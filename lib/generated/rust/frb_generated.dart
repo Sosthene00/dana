@@ -21,6 +21,7 @@ import 'api/structs/unsigned_transaction.dart';
 import 'api/wallet.dart';
 import 'api/wallet/coin_selection.dart';
 import 'api/wallet/setup.dart';
+import 'backup_payload.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'frb_generated.dart';
@@ -213,6 +214,16 @@ abstract class RustLibApi extends BaseApi {
   Future<String> crateApiWalletSpWalletBroadcastUsingBlindbit(
       {required String blindbitUrl, required String tx});
 
+  Future<Uint8List> crateApiWalletSpWalletCreateBackupFile(
+      {required SpWallet that, required String password});
+
+  Future<Uint8List> crateApiWalletSpWalletCreateBackupFileWithKdf(
+      {required SpWallet that,
+      required String password,
+      required int argon2MKib,
+      required int argon2T,
+      required int argon2P});
+
   SilentPaymentUnsignedTransaction
       crateApiWalletSpWalletCreateTransactionFromSelection(
           {required SpWallet that,
@@ -344,6 +355,14 @@ abstract class RustLibApi extends BaseApi {
 
   CrossPlatformFinalizerArg
       get rust_arc_decrement_strong_count_InputSelectionPtr;
+
+  RustArcIncrementStrongCountFnType
+      get rust_arc_increment_strong_count_PayloadError;
+
+  RustArcDecrementStrongCountFnType
+      get rust_arc_decrement_strong_count_PayloadError;
+
+  CrossPlatformFinalizerArg get rust_arc_decrement_strong_count_PayloadErrorPtr;
 
   RustArcIncrementStrongCountFnType
       get rust_arc_increment_strong_count_PaymentCode;
@@ -1425,6 +1444,71 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<Uint8List> crateApiWalletSpWalletCreateBackupFile(
+      {required SpWallet that, required String password}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSpWallet(
+            that, serializer);
+        sse_encode_String(password, serializer);
+        pdeCallFfi(generalizedFrbRustBinding, serializer,
+            funcId: 38, port: port_);
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_list_prim_u_8_strict,
+        decodeErrorData:
+            sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError,
+      ),
+      constMeta: kCrateApiWalletSpWalletCreateBackupFileConstMeta,
+      argValues: [that, password],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiWalletSpWalletCreateBackupFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "SpWallet_create_backup_file",
+        argNames: ["that", "password"],
+      );
+
+  @override
+  Future<Uint8List> crateApiWalletSpWalletCreateBackupFileWithKdf(
+      {required SpWallet that,
+      required String password,
+      required int argon2MKib,
+      required int argon2T,
+      required int argon2P}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSpWallet(
+            that, serializer);
+        sse_encode_String(password, serializer);
+        sse_encode_u_32(argon2MKib, serializer);
+        sse_encode_u_32(argon2T, serializer);
+        sse_encode_u_32(argon2P, serializer);
+        pdeCallFfi(generalizedFrbRustBinding, serializer,
+            funcId: 39, port: port_);
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_list_prim_u_8_strict,
+        decodeErrorData:
+            sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError,
+      ),
+      constMeta: kCrateApiWalletSpWalletCreateBackupFileWithKdfConstMeta,
+      argValues: [that, password, argon2MKib, argon2T, argon2P],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiWalletSpWalletCreateBackupFileWithKdfConstMeta =>
+      const TaskConstMeta(
+        debugName: "SpWallet_create_backup_file_with_kdf",
+        argNames: ["that", "password", "argon2MKib", "argon2T", "argon2P"],
+      );
+
+  @override
   SilentPaymentUnsignedTransaction
       crateApiWalletSpWalletCreateTransactionFromSelection(
           {required SpWallet that,
@@ -1443,7 +1527,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerInputSelection(
             selection, serializer);
         sse_encode_network(network, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
       },
       codec: SseCodec(
         decodeSuccessData:
@@ -1477,7 +1561,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSilentPaymentUnsignedTransaction(
             unsignedTransaction, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41)!;
       },
       codec: SseCodec(
         decodeSuccessData:
@@ -1504,7 +1588,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSpWallet(
             that, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42)!;
       },
       codec: SseCodec(
         decodeSuccessData:
@@ -1530,7 +1614,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSpWallet(
             that, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45)!;
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_opt_String,
@@ -2430,6 +2514,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerInputSelection;
 
   RustArcIncrementStrongCountFnType
+      get rust_arc_increment_strong_count_PayloadError => wire
+          .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError;
+
+  RustArcDecrementStrongCountFnType
+      get rust_arc_decrement_strong_count_PayloadError => wire
+          .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError;
+
+  RustArcIncrementStrongCountFnType
       get rust_arc_increment_strong_count_PaymentCode => wire
           .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPaymentCode;
 
@@ -2505,6 +2597,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return InputSelectionImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  PayloadError
+      dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return PayloadErrorImpl.frbInternalDcoDecode(raw as List<dynamic>);
   }
 
   @protected
@@ -2659,6 +2759,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return InputSelectionImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  PayloadError
+      dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return PayloadErrorImpl.frbInternalDcoDecode(raw as List<dynamic>);
   }
 
   @protected
@@ -3138,6 +3246,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PayloadError
+      sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return PayloadErrorImpl.frbInternalSseDecode(
+        sse_decode_usize(deserializer), sse_decode_i_32(deserializer));
+  }
+
+  @protected
   PaymentCode
       sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPaymentCode(
           SseDeserializer deserializer) {
@@ -3305,6 +3422,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return InputSelectionImpl.frbInternalSseDecode(
+        sse_decode_usize(deserializer), sse_decode_i_32(deserializer));
+  }
+
+  @protected
+  PayloadError
+      sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return PayloadErrorImpl.frbInternalSseDecode(
         sse_decode_usize(deserializer), sse_decode_i_32(deserializer));
   }
 
@@ -3842,6 +3968,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @protected
   void
+      sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          PayloadError self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+        (self as PayloadErrorImpl).frbInternalSseEncode(move: true),
+        serializer);
+  }
+
+  @protected
+  void
       sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPaymentCode(
           PaymentCode self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -4021,6 +4157,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_usize(
         (self as InputSelectionImpl).frbInternalSseEncode(move: null),
+        serializer);
+  }
+
+  @protected
+  void
+      sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPayloadError(
+          PayloadError self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+        (self as PayloadErrorImpl).frbInternalSseEncode(move: null),
         serializer);
   }
 
@@ -4594,6 +4740,26 @@ class InputSelectionImpl extends RustOpaque implements InputSelection {
 }
 
 @sealed
+class PayloadErrorImpl extends RustOpaque implements PayloadError {
+  // Not to be used by end users
+  PayloadErrorImpl.frbInternalDcoDecode(List<dynamic> wire)
+      : super.frbInternalDcoDecode(wire, _kStaticData);
+
+  // Not to be used by end users
+  PayloadErrorImpl.frbInternalSseDecode(BigInt ptr, int externalSizeOnNative)
+      : super.frbInternalSseDecode(ptr, externalSizeOnNative, _kStaticData);
+
+  static final _kStaticData = RustArcStaticData(
+    rustArcIncrementStrongCount:
+        RustLib.instance.api.rust_arc_increment_strong_count_PayloadError,
+    rustArcDecrementStrongCount:
+        RustLib.instance.api.rust_arc_decrement_strong_count_PayloadError,
+    rustArcDecrementStrongCountPtr:
+        RustLib.instance.api.rust_arc_decrement_strong_count_PayloadErrorPtr,
+  );
+}
+
+@sealed
 class PaymentCodeImpl extends RustOpaque implements PaymentCode {
   // Not to be used by end users
   PaymentCodeImpl.frbInternalDcoDecode(List<dynamic> wire)
@@ -4812,6 +4978,35 @@ class SpWalletImpl extends RustOpaque implements SpWallet {
     rustArcDecrementStrongCountPtr:
         RustLib.instance.api.rust_arc_decrement_strong_count_SpWalletPtr,
   );
+
+  /// Produces the encrypted backup file bytes for this wallet.
+  ///
+  /// The BIP-139 section carries the private scan key (allowed on mainnet)
+  /// in the watch-only `sp()` descriptor form and MUST NOT carry spend
+  /// keys or mnemonics (D2, §5.1); the spend secret travels only in the
+  /// secrets block (§5.2), which never exists outside the encrypted
+  /// payload. The password is validated per §6.1 before any bytes are
+  /// written.
+  Future<Uint8List> createBackupFile({required String password}) => RustLib
+      .instance.api
+      .crateApiWalletSpWalletCreateBackupFile(that: this, password: password);
+
+  /// Device-class fallback variant (§6.3.2, encrypt-side only): identical
+  /// to [`SpWallet::create_backup_file`] but with explicit Argon2id
+  /// parameters, recorded in the header (§3.3) and honored as written by
+  /// every reader (§4). The caller decides the device-class question; the
+  /// password policy (§6.1) applies unchanged.
+  Future<Uint8List> createBackupFileWithKdf(
+          {required String password,
+          required int argon2MKib,
+          required int argon2T,
+          required int argon2P}) =>
+      RustLib.instance.api.crateApiWalletSpWalletCreateBackupFileWithKdf(
+          that: this,
+          password: password,
+          argon2MKib: argon2MKib,
+          argon2T: argon2T,
+          argon2P: argon2P);
 
   SilentPaymentUnsignedTransaction createTransactionFromSelection(
           {required List<OwnedOutput> ownedOutputs,

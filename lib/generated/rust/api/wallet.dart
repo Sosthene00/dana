@@ -3,6 +3,7 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import '../backup_payload.dart';
 import '../frb_generated.dart';
 import '../lib.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
@@ -46,6 +47,27 @@ abstract class SpWallet implements RustOpaqueInterface {
           {required String blindbitUrl, required String tx}) =>
       RustLib.instance.api.crateApiWalletSpWalletBroadcastUsingBlindbit(
           blindbitUrl: blindbitUrl, tx: tx);
+
+  /// Produces the encrypted backup file bytes for this wallet.
+  ///
+  /// The BIP-139 section carries the private scan key (allowed on mainnet)
+  /// in the watch-only `sp()` descriptor form and MUST NOT carry spend
+  /// keys or mnemonics (D2, §5.1); the spend secret travels only in the
+  /// secrets block (§5.2), which never exists outside the encrypted
+  /// payload. The password is validated per §6.1 before any bytes are
+  /// written.
+  Future<Uint8List> createBackupFile({required String password});
+
+  /// Device-class fallback variant (§6.3.2, encrypt-side only): identical
+  /// to [`SpWallet::create_backup_file`] but with explicit Argon2id
+  /// parameters, recorded in the header (§3.3) and honored as written by
+  /// every reader (§4). The caller decides the device-class question; the
+  /// password policy (§6.1) applies unchanged.
+  Future<Uint8List> createBackupFileWithKdf(
+      {required String password,
+      required int argon2MKib,
+      required int argon2T,
+      required int argon2P});
 
   SilentPaymentUnsignedTransaction createTransactionFromSelection(
       {required List<OwnedOutput> ownedOutputs,
