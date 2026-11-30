@@ -89,6 +89,12 @@ class FrigateConfirmationMonitor {
   /// test seam: deterministic clock for the B3.8 staleness check.
   final int Function()? nowMillis;
 
+  /// Cadence of the notification-independent B3.8 sweep: every [sweepInterval]
+  /// the stale pending set is reconciled (and the connection re-armed if it
+  /// dropped) even when no block notification arrives — the headers
+  /// notification stream is NOT a liveness signal.
+  final Duration sweepInterval;
+
   /// The single-writer guard (B2.8): when set, the graduation/eviction
   /// writes below go through [WriterLease.ensureOwnership] so a live foreign
   /// writer can never mutate `owned_outputs`/`frigate_candidates`
@@ -98,6 +104,7 @@ class FrigateConfirmationMonitor {
   ElectrumClient? _client;
   StreamSubscription<ElectrumNotification>? _notificationSub;
   Timer? _reconnectTimer;
+  Timer? _sweepTimer;
   bool _stopped = false;
   bool _connecting = false;
   String? _endpoint;
@@ -118,6 +125,7 @@ class FrigateConfirmationMonitor {
     this.onGraduated,
     this.maxSubscriptions = maxSubscriptionsDefault,
     this.reconnectDelay = const Duration(seconds: 5),
+    this.sweepInterval = const Duration(seconds: 60),
     this.nowMillis,
     this.writerLease,
   })  : _candidatesRepository =
@@ -167,12 +175,43 @@ class FrigateConfirmationMonitor {
           'the confirmation monitor never ships without the electrum path');
     }
     await _connectAndSubscribe();
+    _startSweepTimer();
+  }
+
+  /// Notification-independent B3.8 fallback: a periodic sweep reconciles the
+  /// stale pending set (and re-arms the connection when it dropped) even when
+  /// no block notification arrives. The headers notification stream is NOT a
+  /// liveness signal: on the device (2026-11-30) a wedged notification leg
+  /// left a confirmed payment pending 17+ minutes while the monitor believed
+  /// it was connected, because [blockchain.headers.subscribe] was the only
+  /// stale-reconcile trigger.
+  void _startSweepTimer() {
+    _sweepTimer?.cancel();
+    _sweepTimer = Timer.periodic(sweepInterval, (_) {
+      if (_stopped) return;
+      unawaited(_sweepTick());
+    });
+  }
+
+  Future<void> _sweepTick() async {
+    if (_client == null) {
+      // Loud no-op guard: a wedged/broken connection must never stall the
+      // phase-3 fallback silently.
+      Logger()
+          .w('frigate confirmation monitor: sweep tick without a live electrum '
+              'client; re-arming the connection (B3.8 sweep)');
+      await _connectAndSubscribe();
+      return;
+    }
+    await _reconcileStale();
   }
 
   Future<void> stop() async {
     _stopped = true;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _sweepTimer?.cancel();
+    _sweepTimer = null;
     await _notificationSub?.cancel();
     _notificationSub = null;
     await _client?.close();
@@ -184,7 +223,16 @@ class FrigateConfirmationMonitor {
   /// Called on candidate creation (B3.7): subscribe any not-yet-subscribed
   /// pending candidate. Cheap no-op when nothing new is pending.
   Future<void> registerCandidates() async {
-    if (_client == null || _stopped) return;
+    if (_client == null || _stopped) {
+      if (!_stopped) {
+        // Loud no-op guard: a candidate created with no live client must be
+        // visible in the log — the periodic sweep covers its graduation.
+        Logger().w(
+            'frigate confirmation monitor: candidate registration skipped — '
+            'no live electrum client (the periodic B3.8 sweep covers these)');
+      }
+      return;
+    }
     await _syncSubscriptions();
   }
 
@@ -195,7 +243,19 @@ class FrigateConfirmationMonitor {
   }
 
   Future<void> _connectAndSubscribe() async {
-    if (_stopped || _connecting || _endpoint == null) return;
+    if (_stopped) return;
+    if (_connecting) {
+      // Loud no-op guard: a wedged `_connecting` flag must never silently
+      // strand the monitor in "believes it is connecting" forever.
+      Logger().w('frigate confirmation monitor: connect skipped while another '
+          'connect is already in flight (possible wedged _connecting guard)');
+      return;
+    }
+    if (_endpoint == null) {
+      Logger().w('frigate confirmation monitor: connect skipped — no electrum '
+          'endpoint resolved');
+      return;
+    }
     _connecting = true;
     try {
       final client = await _buildClient();
@@ -256,7 +316,14 @@ class FrigateConfirmationMonitor {
   /// remainder is reconciled per block.
   Future<void> _syncSubscriptions() async {
     final client = _client;
-    if (client == null || _stopped) return;
+    if (client == null || _stopped) {
+      if (!_stopped) {
+        Logger()
+            .w('frigate confirmation monitor: subscription sync skipped — no '
+                'live electrum client');
+      }
+      return;
+    }
     try {
       final pending = await _candidatesRepository.getPendingCandidates();
       final bounded = pending.take(maxSubscriptions).toList();

@@ -152,6 +152,7 @@ void main() {
       void Function()? onGraduated,
       int? maxSubscriptions,
       int Function()? nowMillis,
+      Duration? sweepInterval,
     }) {
       return FrigateConfirmationMonitor(
         clientFactory: (endpoint) async => ElectrumClient.connect(endpoint,
@@ -161,6 +162,10 @@ void main() {
             FrigateConfirmationMonitor.maxSubscriptionsDefault,
         nowMillis: nowMillis,
         reconnectDelay: const Duration(milliseconds: 20),
+        // Tests that do not exercise the sweep must never fire it: a 1 h
+        // interval outlives every test below. The production default lives
+        // on the constructor (60 s).
+        sweepInterval: sweepInterval ?? const Duration(hours: 1),
       );
     }
 
@@ -379,15 +384,16 @@ void main() {
 
       await waitUntil(
           'candidate confirmed',
-          () async => (await FrigateCandidatesRepository.instance
-                  .getCandidate(c.txid, c.vout))
-              ?.status ==
-          FrigateCandidateStatus.confirmed);
+          () async =>
+              (await FrigateCandidatesRepository.instance
+                      .getCandidate(c.txid, c.vout))
+                  ?.status ==
+              FrigateCandidateStatus.confirmed);
 
       // The FK parent row exists, with the height the electrum history
       // carried (blockhash is unknown on the electrum leg — nullable).
-      final parent = await db.query('transactions',
-          where: 'txid = ?', whereArgs: [c.txid]);
+      final parent = await db
+          .query('transactions', where: 'txid = ?', whereArgs: [c.txid]);
       expect(parent, hasLength(1),
           reason: 'graduation must create the transactions parent row');
       expect(parent.first['confirmation_height'], 869);
@@ -521,10 +527,11 @@ void main() {
       await monitor.start(endpoint: '127.0.0.1:$port');
       await waitUntil(
           'candidate confirmed',
-          () async => (await FrigateCandidatesRepository.instance
-                  .getCandidate(c.txid, c.vout))
-              ?.status ==
-          FrigateCandidateStatus.confirmed);
+          () async =>
+              (await FrigateCandidatesRepository.instance
+                      .getCandidate(c.txid, c.vout))
+                  ?.status ==
+              FrigateCandidateStatus.confirmed);
 
       // Exactly one row — the dedupe created no second state.
       final owned = await db.query('owned_outputs',
@@ -939,6 +946,86 @@ void main() {
       final freshRow = await FrigateCandidatesRepository.instance
           .getCandidate(fresh.txid, 0);
       expect(freshRow?.status, FrigateCandidateStatus.pending);
+      await monitor.stop();
+    });
+
+    test(
+        'periodic sweep: a stale pending candidate graduates with NO block '
+        'notification (notification-independent fallback, B3.8/B3.3)',
+        () async {
+      // The device failure this guards (2026-11-30): with the app quit, the
+      // fg-service monitor's notification leg wedged and the ONLY stale
+      // reconcile trigger (blockchain.headers.subscribe) never fired — a
+      // confirmed payment stayed pending for 17+ minutes while the monitor
+      // believed it was connected. B3.8's "at least every 10 minutes"
+      // fallback must not depend on notification liveness.
+      var now = 1700000000000;
+      final stale = candidate(
+          txid: 'ee' * 32,
+          script: [0x51, 0x20, 0xb1],
+          firstSeen: now - 11 * 60 * 1000);
+      await FrigateCandidatesRepository.instance.upsertCandidate(stale);
+
+      final shStale = electrumScripthash(stale.script);
+      // The tx sits in the mempool at start, so the subscribe-time
+      // reconcile has nothing to graduate.
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'mempool-status';
+          case 'blockchain.scripthash.get_history':
+            return [
+              {'height': 0, 'tx_hash': stale.txid},
+            ];
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+
+      final monitor = makeMonitor(
+        nowMillis: () => now,
+        sweepInterval: const Duration(milliseconds: 50),
+      );
+      await monitor.start(endpoint: '127.0.0.1:$port');
+      await waitUntil(
+          'initial subscribe',
+          () async => server
+              .paramsFor('blockchain.scripthash.subscribe')
+              .contains(shStale));
+
+      // The tx confirms and the clock crosses the staleness window — but NO
+      // notification is pushed. Only the periodic sweep can graduate it.
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'mempool-status';
+          case 'blockchain.scripthash.get_history':
+            if (params.first as String == shStale) {
+              return [
+                {'height': 900, 'tx_hash': stale.txid},
+              ];
+            }
+            return const [];
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+      now += 11 * 60 * 1000;
+
+      await waitUntil(
+          'sweep graduated the stale candidate without any block notification',
+          () async =>
+              (await FrigateCandidatesRepository.instance
+                      .getCandidate(stale.txid, 0))
+                  ?.status ==
+              FrigateCandidateStatus.confirmed);
+      final owned = await db
+          .query('owned_outputs', where: 'txid = ?', whereArgs: [stale.txid]);
+      expect(owned, hasLength(1));
       await monitor.stop();
     });
 
