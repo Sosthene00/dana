@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -655,6 +656,13 @@ void main() {
 
       final monitor = makeMonitor();
       await monitor.start(endpoint: '127.0.0.1:$port');
+      // start() wires the monitor and returns; the connection comes up
+      // asynchronously — observe readiness via the server, not timing.
+      await waitUntil(
+          'initial subscribe',
+          () async => server
+              .paramsFor('blockchain.scripthash.subscribe')
+              .contains(electrumScripthash(c.script)));
       final firstSubscribes = server.requestMethods
           .where((m) => m == 'blockchain.scripthash.subscribe')
           .length;
@@ -752,6 +760,17 @@ void main() {
       await monitor.start(endpoint: '127.0.0.1:$port');
 
       final allScripts = shByScript.keys.toSet();
+      // start() wires the monitor and returns; the connection comes up
+      // asynchronously — wait for the capped subscription set.
+      await waitUntil(
+          'capped subscribe set',
+          () async =>
+              server
+                  .paramsFor('blockchain.scripthash.subscribe')
+                  .toSet()
+                  .intersection(allScripts)
+                  .length ==
+              2);
       final subscribed = server
           .paramsFor('blockchain.scripthash.subscribe')
           .toSet()
@@ -1026,6 +1045,45 @@ void main() {
       final owned = await db
           .query('owned_outputs', where: 'txid = ?', whereArgs: [stale.txid]);
       expect(owned, hasLength(1));
+      await monitor.stop();
+    });
+
+    test('sweep re-arm recovers from a wedged _connecting guard (B3.8 sweep)',
+        () async {
+      // dsh finding 2026-11-30: the sweep's re-arm called
+      // _connectAndSubscribe, whose `_connecting` no-op guard silently ate
+      // the attempt whenever a previous connect never completed — the
+      // sweep logged loudly but never restored liveness. The sweep tick
+      // must treat a connect still in flight a full sweep interval later
+      // as wedged and force a fresh attempt.
+      final c = candidate(txid: 'ff' * 32, script: [0x51, 0x20, 0xc1]);
+      await FrigateCandidatesRepository.instance.upsertCandidate(c);
+      final expected = electrumScripthash(c.script);
+
+      var calls = 0;
+      final monitor = FrigateConfirmationMonitor(
+        clientFactory: (endpoint) {
+          calls++;
+          if (calls == 1) {
+            // First connect hangs forever: `_connecting` stays true and
+            // the finally-reset never runs (the wedged-flag shape).
+            return Completer<ElectrumClient>().future;
+          }
+          return ElectrumClient.connect(endpoint,
+              timeout: const Duration(seconds: 5));
+        },
+        reconnectDelay: const Duration(milliseconds: 20),
+        sweepInterval: const Duration(milliseconds: 50),
+      );
+      await monitor.start(endpoint: '127.0.0.1:$port');
+
+      await waitUntil(
+          'sweep re-armed past the wedged _connecting guard',
+          () async => server
+              .paramsFor('blockchain.scripthash.subscribe')
+              .contains(expected),
+          timeout: const Duration(seconds: 10));
+      expect(calls, greaterThan(1));
       await monitor.stop();
     });
 

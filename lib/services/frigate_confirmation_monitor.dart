@@ -105,6 +105,8 @@ class FrigateConfirmationMonitor {
   StreamSubscription<ElectrumNotification>? _notificationSub;
   Timer? _reconnectTimer;
   Timer? _sweepTimer;
+  bool _sweepInFlight = false;
+  int _connectAttempt = 0;
   bool _stopped = false;
   bool _connecting = false;
   String? _endpoint;
@@ -174,8 +176,11 @@ class FrigateConfirmationMonitor {
           'resolved electrum endpoint (frigateelectrumurl or frigateurl); '
           'the confirmation monitor never ships without the electrum path');
     }
-    await _connectAndSubscribe();
     _startSweepTimer();
+    // Fire-and-forget: a hung initial connect must never leave start() (and
+    // with it the whole service) suspended — the sweep re-arm below owns
+    // recovery, exactly as it does for a connection lost later on.
+    unawaited(_connectAndSubscribe());
   }
 
   /// Notification-independent B3.8 fallback: a periodic sweep reconciles the
@@ -188,15 +193,26 @@ class FrigateConfirmationMonitor {
   void _startSweepTimer() {
     _sweepTimer?.cancel();
     _sweepTimer = Timer.periodic(sweepInterval, (_) {
-      if (_stopped) return;
-      unawaited(_sweepTick());
+      if (_stopped || _sweepInFlight) return;
+      _sweepInFlight = true;
+      unawaited(_sweepTick().whenComplete(() => _sweepInFlight = false));
     });
   }
 
+  /// Re-arms the connection from the sweep. A connect still in flight a full
+  /// sweep interval after it started is wedged in practice (real connects
+  /// complete in well under one interval — the client timeout bounds them),
+  /// and a stuck `_connecting` flag must never be permanent: this is the
+  /// silent-strand shape the 2026-11-30 device stall exposed.
   Future<void> _sweepTick() async {
     if (_client == null) {
-      // Loud no-op guard: a wedged/broken connection must never stall the
-      // phase-3 fallback silently.
+      if (_connecting) {
+        Logger()
+            .w('frigate confirmation monitor: connect still in flight at sweep '
+                'time — resetting the wedged _connecting guard (B3.8 sweep '
+                're-arm)');
+        _connecting = false;
+      }
       Logger()
           .w('frigate confirmation monitor: sweep tick without a live electrum '
               'client; re-arming the connection (B3.8 sweep)');
@@ -257,9 +273,20 @@ class FrigateConfirmationMonitor {
       return;
     }
     _connecting = true;
+    final attempt = ++_connectAttempt;
     try {
       final client = await _buildClient();
       if (_stopped) {
+        await client.close();
+        return;
+      }
+      if (attempt != _connectAttempt) {
+        // A newer connect attempt superseded this one (e.g. the sweep
+        // re-armed past a wedged attempt that only resolved later):
+        // never clobber the live client with a surplus one — close it.
+        Logger()
+            .w('frigate confirmation monitor: surplus connect resolved after a '
+                'newer attempt; closing it');
         await client.close();
         return;
       }
