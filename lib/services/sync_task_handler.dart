@@ -176,6 +176,11 @@ class SynchronizationTaskHandler extends TaskHandler {
         // snapshot (bar/banner, B4.3/B4.4).
         onEventProcessed: () => FlutterForegroundTask.sendDataToMain(
             {bgKeyFrigateRefresh: true, ...serviceFrigateState.snapshot()}),
+        // B4.5 (defect C): the scanner's live tip must reach the main
+        // isolate's ChainState — the home screen renders from ChainState,
+        // which only hears the (possibly stale) blindbit poll otherwise.
+        onTip: (height) =>
+            FlutterForegroundTask.sendDataToMain({bgKeyChainTip: height}),
       );
       _frigateWriter = controller;
 

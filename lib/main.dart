@@ -70,6 +70,10 @@ Future<void> main() async {
     // over from the foreground service exclusively through the writer lease
     // (stale >= 10 s = service confirmed down).
     writerLease: WriterLease(writerId: WriterLease.appWriterId),
+    // B4.5 (defect C): when the app isolate IS the writer (in-process path),
+    // its scanner tips reach ChainState directly — the same contract the
+    // fg-service isolate fulfils over IPC with {bgKeyChainTip: h}.
+    onTip: chainState.applyServiceTip,
     // phase 3 (B3.3): a graduation moved satoshis into owned_outputs —
     // refresh the confirmed balance from the repository.
     onGraduated: () {

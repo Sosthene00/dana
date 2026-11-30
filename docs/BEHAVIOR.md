@@ -206,6 +206,13 @@ branch cut from `dev`.
   retry"), no crash, no data loss, no silent fallback; the banner clears on the next
   successful interaction. All user-visible errors are human-readable (no `AnyhowException`,
   no os error N).
+- **B4.5** The home-screen chain tip tracks the selected backend's LIVE tip: on the
+  frigate path the fg-service isolate forwards every well-formed scanner `Tip` height to
+  the main isolate (typed `bgKeyChainTip` message; the in-process writer applies it
+  directly) and ChainState adopts it WITHOUT an app restart. The periodic blindbit poll
+  never regresses the displayed tip below the last forwarded scanner tip (its source may
+  lag the scanner). A wrong-typed or non-positive tip payload is dropped, never
+  misinterpreted (the RefreshKind typed-contract pattern).
 
 ## 5. Backend configuration and privacy
 
@@ -385,6 +392,7 @@ existence by the audit pass.
 | B4.2 | `test/states/frigate_state_test.dart::B4.2/B3.2: only pending candidates count; confirmed/dropped never` + `test/repositories/send_availability_test.dart::B6.1/B4.2 — send-availability from confirmed balance only (a)/(b)/(c)` — the "never included in send-availability checks" leg: `lib/repositories/owned_outputs_repository.dart::getUnspentBalance`/`getUnspentOutputs` (the send path's availability surface) read `owned_outputs` only; pending candidates never join it, graduation moves the sats in, dropped/re-pended never do |
 | B4.3 | `test/states/frigate_state_test.dart::indeterminate until the first progress report; Tip shows the bar` + `test/states/frigate_state_test.dart::determinate from scanner-reported heights (Confirmed vs Tip)` + `test/states/frigate_state_test.dart::hidden at CaughtUp, and the value is reset (never stale)` + `test/states/frigate_state_test.dart::mempool (Unconfirmed) and Spent events never touch the bar` |
 | B4.4 | `test/states/frigate_state_test.dart::a Disconnected event shows the banner` + `test/states/frigate_state_test.dart::the banner clears on the next successful interaction (Tip)` + `test/states/frigate_state_test.dart::a failed start marks the backend unreachable` + `test/services/frigate_url_probe_test.dart::server rejecting server.version: human-readable probe error` (human-readable errors) |
+| B4.5 | `test/services/chain_tip_delivery_contract_test.dart::a scanner Tip event through the real SynchronizationTaskHandler wiring reaches the main isolate as {chainTip: <height>}` (writer leg: the fg-service wiring ships every well-formed scanner Tip over IPC) + `test/services/chain_tip_delivery_contract_test.dart::the forwarded tip message advances ChainState past the stale blindbit poll without a restart` (consumer leg: the real SyncService handler applies the tip) + `test/services/chain_tip_delivery_contract_test.dart::the blindbit poll never regresses the tip below the forwarded scanner tip` (poll-vs-scanner floor) + `test/services/chain_tip_delivery_contract_test.dart::a lower scanner tip never regresses the displayed tip` (monotonic adoption) + `test/services/chain_tip_delivery_contract_test.dart::malformed or wrong-typed tip payloads are dropped, never misinterpreted` (typed contract; mutation-checked: flipping the sender key or payload type lands these red) |
 | B5.1 | `test/services/frigate_url_probe_test.dart::reachable server: completes, handshake is server.version FIRST` + `test/services/frigate_url_probe_test.dart::malformed URLs fail as parse errors (B5.1)` + `test/services/frigate_url_probe_test.dart::unreachable port: probe error, message is human-readable` + `test/widgets/frigate_backend_screen_test.dart::B5.1 regression: a probe failure on a public save shows the inline error and saves nothing (no warning either)` |
 | B5.2 | `test/services/frigate_warning_gate_test.dart::private declaration (B5.2 default): proceed` + `test/repositories/frigate_disclosure_test.dart::default is PRIVATE — public is always opt-in` + `test/widgets/frigate_backend_screen_test.dart::B5.2 (R11): a successful Frigate save starts the subscription in-session — the post-ack trigger needs no restart` |
 | B5.3 | `test/widgets/frigate_backend_screen_test.dart::B5.3 (R12): public save fires the warning AT SAVE; "No" aborts with the old settings fully intact` + `test/services/frigate_warning_gate_test.dart::public, unacked (pre-ruling state): warning fires once, held` |

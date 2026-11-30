@@ -102,6 +102,27 @@ const String bgKeyFatalError = 'fatalError';
 /// existing state, it does not rescan).
 const String bgKeyFrigateRefresh = 'frigateRefresh';
 
+/// The foreground service forwards the scanner's live chain tip on this key
+/// (B4.5, defect C of the 2026-11-30 clean-stack run): the subscription and
+/// its `Tip` events live in the service isolate (B2.1), but the UI tip lives
+/// in the main isolate's ChainState — without this message the home-screen
+/// tip stays at whatever the blindbit poll last reported (on the rig: the
+/// wallet's birthday checkpoint, 13k blocks behind).
+const String bgKeyChainTip = 'chainTip';
+
+/// Typed wire contract for the [bgKeyChainTip] payload (the RefreshKind
+/// pattern): the tip height crosses the isolate boundary as a positive int.
+/// [tryFromWire] returns null for anything else — a wrong-typed or
+/// non-positive payload from a stale sender is dropped loudly, never
+/// misinterpreted as a tip height.
+final class ChainTipWire {
+  static int? tryFromWire(Object? raw) {
+    if (raw is! int) return null;
+    if (raw <= 0) return null;
+    return raw;
+  }
+}
+
 // Message keys sent to the background sync service from the main isolate.
 const String bgKeySync = 'sync';
 

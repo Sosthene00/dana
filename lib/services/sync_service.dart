@@ -110,6 +110,18 @@ class SyncService {
         }
       }
     }
+
+    // B4.5 (defect C): the service isolate forwarded the scanner's live
+    // chain tip — adopt it so the UI tip tracks the chain without a restart.
+    // Typed payload (ChainTipWire): anything but a positive int is dropped.
+    if (data.containsKey(bgKeyChainTip)) {
+      final tip = ChainTipWire.tryFromWire(data[bgKeyChainTip]);
+      if (tip == null) {
+        Logger().e('invalid bgKeyChainTip payload: ${data[bgKeyChainTip]}');
+      } else {
+        _chainState.applyServiceTip(tip);
+      }
+    }
   }
 
   Future<void> stop() async {

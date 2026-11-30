@@ -58,6 +58,12 @@ class FrigateSubscriptionController {
   /// Called after every processed event — the foreground-service wiring
   /// pings the main isolate so the UI re-reads the DB (B2.2).
   final void Function()? onEventProcessed;
+
+  /// B4.5: called for every well-formed scanner `Tip` with its height — the
+  /// fg-service wiring forwards it to the main isolate ({bgKeyChainTip: h});
+  /// the in-process wiring applies it to ChainState directly. Malformed
+  /// tips never reach this callback (the B5.5 payload guard is reused).
+  final void Function(int height)? _onTip;
   StreamSubscription<FrigateEventDto>? _events;
   bool _starting = false;
 
@@ -75,7 +81,11 @@ class FrigateSubscriptionController {
     /// Called after every processed event (used by the foreground-service
     /// wiring to ping the main isolate so the UI refreshes from the DB).
     this.onEventProcessed,
+
+    /// B4.5: called for every well-formed scanner `Tip` (see [onTip]).
+    void Function(int height)? onTip,
   })  : _frigateState = frigateState,
+        _onTip = onTip,
         _monitor = confirmationMonitor ??
             FrigateConfirmationMonitor(
               onGraduated: onGraduated,
@@ -166,6 +176,15 @@ class FrigateSubscriptionController {
         // B4.3/B4.4: the catch-up bar and the unreachable banner track the
         // subscription lifecycle (Tip/Confirmed/CaughtUp/Disconnected).
         _frigateState.applyLifecycle(event);
+        // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
+        // LIVE tip to the caller — the fg-service wiring ships it to the
+        // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
+        // it to ChainState directly. Well-formed tips only: the B5.5 payload
+        // guard is reused so a foreign/malformed tip never crosses this seam.
+        if (event case FrigateEventDto_Tip(:final height, :final hash)
+            when FrigateState.validateTip(height, hash) == null) {
+          _onTip?.call(height);
+        }
         await _handler.handleEvent(event);
         await _frigateState.refresh();
         onEventProcessed?.call();
