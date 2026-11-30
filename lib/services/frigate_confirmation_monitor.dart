@@ -106,6 +106,12 @@ class FrigateConfirmationMonitor {
   Timer? _reconnectTimer;
   Timer? _sweepTimer;
   bool _sweepInFlight = false;
+
+  /// When the in-flight sweep tick started — the B3.8 sweep-liveness
+  /// watchdog: a tick still in flight a full sweep interval later is wedged
+  /// in practice, and the guard must reset (loudly) instead of stranding
+  /// the sweep silently forever.
+  DateTime? _sweepInFlightSince;
   int _connectAttempt = 0;
   bool _stopped = false;
   bool _connecting = false;
@@ -193,9 +199,32 @@ class FrigateConfirmationMonitor {
   void _startSweepTimer() {
     _sweepTimer?.cancel();
     _sweepTimer = Timer.periodic(sweepInterval, (_) {
-      if (_stopped || _sweepInFlight) return;
+      if (_stopped) return;
+      if (_sweepInFlight) {
+        final since = _sweepInFlightSince;
+        if (since != null &&
+            DateTime.now().difference(since) <= sweepInterval) {
+          // Normal overlap suppression: the previous tick is still running.
+          return;
+        }
+        // A tick still in flight a full sweep interval later is wedged in
+        // practice (real reconciles complete in well under one interval —
+        // the client timeout bounds them). Resetting loudly beats
+        // stranding the sweep silently forever: this silent strand was the
+        // only guard that reproduces the 2026-11-30 clean-stack signature
+        // (zero monitor lines for 30+ minutes, candidate stuck pending).
+        Logger().e('frigate confirmation monitor: sweep tick in flight for '
+            '>= one full sweep interval — treating it as wedged, resetting '
+            'the in-flight guard and running a fresh tick (B3.8 sweep '
+            'liveness)');
+        _sweepInFlight = false;
+      }
       _sweepInFlight = true;
-      unawaited(_sweepTick().whenComplete(() => _sweepInFlight = false));
+      _sweepInFlightSince = DateTime.now();
+      unawaited(_sweepTick().whenComplete(() {
+        _sweepInFlight = false;
+        _sweepInFlightSince = null;
+      }));
     });
   }
 
@@ -238,14 +267,30 @@ class FrigateConfirmationMonitor {
 
   /// Called on candidate creation (B3.7): subscribe any not-yet-subscribed
   /// pending candidate. Cheap no-op when nothing new is pending.
+  ///
+  /// B3.7 one-event-loop-turn duty: when no client is live, the register
+  /// call TRIGGERS the connect instead of silently deferring to the
+  /// periodic sweep — the connect's trailing [_syncSubscriptions] subscribes
+  /// the pending set as soon as the connection is up. The sweep stays the
+  /// fallback, never the path (the 2026-11-30 stall shape).
   Future<void> registerCandidates() async {
-    if (_client == null || _stopped) {
-      if (!_stopped) {
-        // Loud no-op guard: a candidate created with no live client must be
-        // visible in the log — the periodic sweep covers its graduation.
-        Logger().w(
-            'frigate confirmation monitor: candidate registration skipped — '
-            'no live electrum client (the periodic B3.8 sweep covers these)');
+    if (_stopped) {
+      Logger().i('frigate confirmation monitor: candidate registration '
+          'skipped — monitor stopped');
+      return;
+    }
+    if (_client == null) {
+      if (_connecting) {
+        Logger().i('frigate confirmation monitor: candidate registration '
+            'while a connect is in flight — the connect\u2019s trailing '
+            'subscription sync covers the new candidates (B3.7); if that '
+            'connect fails, its failure log + reconnect timer retry and the '
+            'periodic sweep is the backstop (B3.8)');
+      } else {
+        Logger().w('frigate confirmation monitor: candidate registration '
+            'with no live electrum client — triggering a connect now (B3.7; '
+            'the periodic sweep stays the fallback)');
+        unawaited(_connectAndSubscribe());
       }
       return;
     }
@@ -348,6 +393,9 @@ class FrigateConfirmationMonitor {
         Logger()
             .w('frigate confirmation monitor: subscription sync skipped — no '
                 'live electrum client');
+      } else {
+        Logger().i('frigate confirmation monitor: subscription sync skipped '
+            '— monitor stopped');
       }
       return;
     }
@@ -357,6 +405,7 @@ class FrigateConfirmationMonitor {
       _polled = pending.skip(maxSubscriptions).toList();
 
       final targetScripts = <String>{};
+      var newSubscriptions = 0;
       for (final candidate in bounded) {
         final scripthash =
             electrumScripthash(Uint8List.fromList(candidate.script));
@@ -364,10 +413,15 @@ class FrigateConfirmationMonitor {
         if (_subscribed.contains(scripthash)) continue;
         await client.subscribeScripthash(scripthash);
         _subscribed.add(scripthash);
+        newSubscriptions++;
         // The subscribe response already reflects any history that exists —
         // reconcile immediately so a candidate created after its tx was
         // mined (or while the monitor was down) still graduates.
         await _reconcileScripthash(scripthash);
+      }
+      if (newSubscriptions > 0) {
+        Logger().i('frigate confirmation monitor: subscribed '
+            '$newSubscriptions new scripthash(es) (B3.7)');
       }
 
       // Prune subscriptions whose candidates are no longer pending.
@@ -406,7 +460,13 @@ class FrigateConfirmationMonitor {
   /// Reconcile every pending candidate mapped to [scripthash] (B3.8).
   Future<void> _reconcileScripthash(String scripthash) async {
     final client = _client;
-    if (client == null || _stopped) return;
+    if (client == null || _stopped) {
+      if (!_stopped) {
+        Logger().w('frigate confirmation monitor: scripthash reconcile '
+            'skipped for $scripthash — no live electrum client');
+      }
+      return;
+    }
     try {
       final pending = await _candidatesRepository.getPendingCandidates();
       for (final candidate in pending) {
@@ -427,7 +487,13 @@ class FrigateConfirmationMonitor {
   /// candidates and subscribed pendings older than [staleReconcileAge].
   Future<void> _reconcileStale() async {
     final client = _client;
-    if (client == null || _stopped) return;
+    if (client == null || _stopped) {
+      if (!_stopped) {
+        Logger().w('frigate confirmation monitor: stale reconcile skipped — '
+            'no live electrum client');
+      }
+      return;
+    }
     try {
       final now = nowMillis?.call() ?? DateTime.now().millisecondsSinceEpoch;
       for (final candidate in _polled.toList()) {
@@ -451,7 +517,13 @@ class FrigateConfirmationMonitor {
     ElectrumClient? client,
   }) async {
     final active = client ?? _client;
-    if (active == null || _stopped) return;
+    if (active == null || _stopped) {
+      if (active == null && !_stopped) {
+        Logger().w('frigate confirmation monitor: reconcile skipped for '
+            '${candidate.txid}x${candidate.vout} — no live electrum client');
+      }
+      return;
+    }
 
     // Re-read the row: it may have graduated/dropped/been re-pended since
     // the triggering event (the registry mirrors current observation).

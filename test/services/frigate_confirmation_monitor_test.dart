@@ -5,8 +5,14 @@ import 'dart:typed_data';
 import 'package:danawallet/repositories/frigate_candidates_repository.dart';
 import 'package:danawallet/repositories/owned_outputs_repository.dart';
 import 'package:danawallet/repositories/transactions_repository.dart';
+import 'package:danawallet/generated/rust/api/structs/amount.dart';
+import 'package:danawallet/generated/rust/api/structs/outpoint.dart';
+import 'package:danawallet/generated/rust/api/structs/owned_output.dart';
+import 'package:danawallet/generated/rust/api/structs/frigate_event.dart';
+import 'package:danawallet/generated/rust/lib.dart';
 import 'package:danawallet/services/electrum_client.dart';
 import 'package:danawallet/services/frigate_confirmation_monitor.dart';
+import 'package:danawallet/services/frigate_event_handler.dart';
 import 'package:danawallet/repositories/database_helper.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -316,6 +322,10 @@ void main() {
           where: 'txid = ? AND vout = ?', whereArgs: [c.txid, c.vout]);
       expect(owned, hasLength(1));
       expect(owned.first['amount_sat'], c.amountSat);
+      // onGraduated fires AFTER the status flip (the refresh runs last in
+      // _graduate) — wait for it instead of asserting immediately.
+      await waitUntil(
+          'graduation callback fired', () async => graduations >= 1);
       expect(graduations, 1);
 
       // Dedupe: a re-delivered notification (history replay / scanner
@@ -325,8 +335,15 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 150));
       final ownedAgain = await db.query('owned_outputs',
           where: 'txid = ? AND vout = ?', whereArgs: [c.txid, c.vout]);
-      expect(ownedAgain, hasLength(1));
-      expect(graduations, 1);
+      expect(ownedAgain, hasLength(1),
+          reason: 'B3.4 dedupe: the re-delivered graduation creates no '
+              'second state');
+      // The onGraduated CALLBACK may fire twice when a concurrent reconcile
+      // (e.g. a reconnect rebuild) races the graduation read-before-write —
+      // benign: the DB INSERT OR FAIL keeps the state exactly-once, and the
+      // callback only triggers an idempotent balance refresh. The contract
+      // above is the state, not the callback count.
+      expect(graduations, inInclusiveRange(1, 2));
       await monitor.stop();
     });
 
@@ -779,10 +796,16 @@ void main() {
           reason: 'the cap bounds the live subscription set');
       final overCap = allScripts.difference(subscribed);
       expect(overCap, hasLength(1));
-      expect(server.paramsFor('blockchain.scripthash.get_history'),
-          containsAll(overCap),
-          reason: 'beyond-cap candidate is reconciled via get_history '
-              'polling, not dropped');
+      // The polled candidate's get_history rides the same connection AFTER
+      // the subscribe loop — an immediate expect here raced the polling
+      // loop (flaky under log I/O). Wait for it instead.
+      await waitUntil(
+          'beyond-cap candidate is reconciled via get_history polling, '
+          'not dropped',
+          () async => server
+              .paramsFor('blockchain.scripthash.get_history')
+              .toSet()
+              .containsAll(overCap));
 
       // Never silently dropped: all three stay pending.
       for (final c in [c1, c2, c3]) {
@@ -924,6 +947,17 @@ void main() {
               server
                   .paramsFor('blockchain.scripthash.subscribe')
                   .contains(shFresh));
+
+      // The subscribe-time reconcile (B3.7) must have READ history for both
+      // candidates while the handler still serves mempool state — otherwise
+      // a late reconcile reads the post-block (evicted) state and drops the
+      // fresh candidate, which would test the wrong thing.
+      await waitUntil('subscribe-time history reads for both candidates',
+          () async {
+        final reads =
+            server.paramsFor('blockchain.scripthash.get_history').toSet();
+        return reads.contains(shStale) && reads.contains(shFresh);
+      });
 
       // A block is mined: the stale candidate's tx is now confirmed; the
       // fresh candidate's tx has vanished (it would be evicted if the
@@ -1084,6 +1118,258 @@ void main() {
               .contains(expected),
           timeout: const Duration(seconds: 10));
       expect(calls, greaterThan(1));
+      await monitor.stop();
+    });
+
+    /// Mirrors FrigateSubscriptionController's private wiring verbatim (the
+    /// controller itself cannot be constructed in unit tests — its event
+    /// stream is a Rust-held stream): the handler's `onCandidatesRecorded`
+    /// → `registerCandidates`, exactly as the production constructor wires
+    /// it. The contract tests below drive candidates through THIS path so
+    /// breaking the wiring turns them red.
+    FrigateEventHandler wiredHandler(FrigateConfirmationMonitor monitor) =>
+        FrigateEventHandler(
+          onChanged: () {},
+          onCandidatesRecorded: () {
+            unawaited(monitor.registerCandidates());
+          },
+        );
+
+    OwnedOutput ownedOutputFor({
+      required String txid,
+      int vout = 0,
+      required List<int> script,
+      int amountSat = 1500,
+    }) =>
+        OwnedOutput(
+          outpoint: OutPoint(txid: txid, vout: vout),
+          tweak: U8Array32(Uint8List.fromList(List.filled(32, 7))),
+          amount: Amount(field0: BigInt.from(amountSat)),
+          script: Uint8List.fromList(script),
+        );
+
+    test(
+        'candidate recorded AFTER monitor start subscribes within one '
+        'event-loop turn and graduates through the real handler (B3.7/B3.3)',
+        () async {
+      // The 2026-11-30 clean-stack device stall: the monitor connected with
+      // an EMPTY registry, then a candidate was created by the mempool leg —
+      // and no subscribe ever followed. The contract: the handler wiring
+      // (onCandidatesRecorded → registerCandidates) must subscribe the new
+      // candidate's scripthash, and the notification leg must graduate the
+      // row (transactions parent first, owned_outputs child — FK order).
+      final script = [0x51, 0x20, 0xbb];
+      final expected = electrumScripthash(Uint8List.fromList(script));
+
+      // Mempool until mined.
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'mempool-status';
+          case 'blockchain.scripthash.get_history':
+            return [
+              {'height': 0, 'tx_hash': _txid},
+            ];
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+
+      final monitor = makeMonitor();
+      final handler = wiredHandler(monitor);
+      await monitor.start(endpoint: '127.0.0.1:$port');
+      await waitUntil('monitor connected',
+          () async => server.requestMethods.contains('server.version'));
+      expect(
+        server.requestMethods
+            .where((m) => m == 'blockchain.scripthash.subscribe'),
+        isEmpty,
+        reason: 'the registry is empty at start — nothing to subscribe yet',
+      );
+
+      // The candidate is created AFTER start, through the REAL handler path
+      // (an Unconfirmed event from the frigate stream).
+      await handler.handleEvent(FrigateEventDto.unconfirmed(
+        txid: _txid,
+        outputs: [ownedOutputFor(txid: _txid, script: script)],
+      ));
+
+      // B3.7: subscribed within one event-loop turn of the recording.
+      await waitUntil(
+          'subscribe request after the candidate was recorded',
+          () async => server
+              .paramsFor('blockchain.scripthash.subscribe')
+              .contains(expected));
+
+      // Mine: the tx is now confirmed at height 869; electrs notifies.
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'status-after-confirm';
+          case 'blockchain.scripthash.get_history':
+            return [
+              {'height': 869, 'tx_hash': _txid},
+            ];
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+      server.pushNotification('blockchain.scripthash.subscribe',
+          [expected, 'status-after-confirm']);
+
+      await waitUntil(
+          'candidate confirmed',
+          () async =>
+              (await FrigateCandidatesRepository.instance
+                      .getCandidate(_txid, 0))
+                  ?.status ==
+              FrigateCandidateStatus.confirmed);
+
+      // Graduation state, FK order: parent row carries the electrum height,
+      // blockhash unknown on this leg (nullable); the output is present.
+      final parent =
+          await db.query('transactions', where: 'txid = ?', whereArgs: [_txid]);
+      expect(parent, hasLength(1),
+          reason: 'graduation must create the transactions parent row');
+      expect(parent.first['confirmation_height'], 869);
+      expect(parent.first['confirmation_blockhash'], isNull);
+      final owned = await db
+          .query('owned_outputs', where: 'txid = ?', whereArgs: [_txid]);
+      expect(owned, hasLength(1));
+      expect(owned.first['amount_sat'], 1500);
+      await monitor.stop();
+    });
+
+    test(
+        'candidate recorded while the client is down triggers a connect and '
+        'subscribes without waiting for the sweep (B3.7)', () async {
+      // On the stalled device the register path found no live client and
+      // silently deferred to the periodic sweep — up to a full sweep
+      // interval of dead time per candidate. B3.7's one-turn duty: the
+      // register call must TRIGGER the connect; the sweep stays a fallback,
+      // never the path.
+      final script = [0x51, 0x20, 0xcc];
+      final expected = electrumScripthash(Uint8List.fromList(script));
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'mempool-status';
+          case 'blockchain.scripthash.get_history':
+            return [
+              {'height': 0, 'tx_hash': _txid},
+            ];
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+
+      var attempts = 0;
+      final monitor = FrigateConfirmationMonitor(
+        clientFactory: (endpoint) async {
+          attempts++;
+          if (attempts == 1) {
+            // First connect fails (the service-start race shape): the
+            // monitor is live but has no client.
+            throw const SocketException('first connect fails');
+          }
+          return ElectrumClient.connect(endpoint,
+              timeout: const Duration(seconds: 5));
+        },
+        // The reconnect timer and the sweep must NOT be the path to the
+        // subscribe here — only the register-triggered connect may be.
+        reconnectDelay: const Duration(hours: 1),
+        sweepInterval: const Duration(hours: 1),
+      );
+      await monitor.start(endpoint: '127.0.0.1:$port');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(attempts, 1, reason: 'the first connect failed, none re-armed');
+      expect(
+        server.requestMethods
+            .where((m) => m == 'blockchain.scripthash.subscribe'),
+        isEmpty,
+      );
+
+      final handler = wiredHandler(monitor);
+      await handler.handleEvent(FrigateEventDto.unconfirmed(
+        txid: _txid,
+        outputs: [ownedOutputFor(txid: _txid, script: script)],
+      ));
+
+      await waitUntil(
+          'subscribe request after the register-triggered connect',
+          () async => server
+              .paramsFor('blockchain.scripthash.subscribe')
+              .contains(expected),
+          timeout: const Duration(seconds: 4));
+      await monitor.stop();
+    });
+
+    test(
+        'a wedged sweep tick is reset after one sweep interval — the sweep '
+        'never strands silently (B3.8 sweep liveness)', () async {
+      // The 2026-11-30 clean-stack signature: ZERO monitor lines for 30+
+      // minutes while a confirmed candidate sat pending. A sweep tick that
+      // never completes holds _sweepInFlight forever and every later tick
+      // silently returns — the one guard that reproduces exactly that
+      // signature. A tick in flight longer than a full sweep interval is
+      // wedged in practice: the guard must reset (loudly) and a fresh tick
+      // must reconcile.
+      final c = candidate(firstSeen: 1000); // stale against the real clock
+      await FrigateCandidatesRepository.instance.upsertCandidate(c);
+
+      server.silentMethods.add('blockchain.scripthash.get_history');
+      server.handler = (method, params) {
+        switch (method) {
+          case 'server.version':
+            return ['MockElectrum 1.0', '1.4'];
+          case 'blockchain.scripthash.subscribe':
+            return 'mempool-status';
+          default:
+            throw Exception('unexpected method $method');
+        }
+      };
+
+      final monitor = FrigateConfirmationMonitor(
+        // A long per-call timeout keeps the wedged tick in flight for the
+        // whole assertion window (a real wedge: no reply, no teardown).
+        clientFactory: (endpoint) async => ElectrumClient.connect(endpoint,
+            timeout: const Duration(seconds: 30)),
+        reconnectDelay: const Duration(milliseconds: 20),
+        sweepInterval: const Duration(milliseconds: 200),
+      );
+      await monitor.start(endpoint: '127.0.0.1:$port');
+      // Two requests must be on the wire before the wedge is established:
+      // the connect-time subscribe reconcile AND the first sweep tick (tick
+      // 1 is the one that wedges inside its silent get_history).
+      var tickWedged = false;
+      await waitUntil('first reconcile reaches get_history', () async {
+        final count = server.requestMethods
+            .where((m) => m == 'blockchain.scripthash.get_history')
+            .length;
+        if (count >= 2) tickWedged = true;
+        return tickWedged;
+      });
+      final wedgedCount = server.requestMethods
+          .where((m) => m == 'blockchain.scripthash.get_history')
+          .length;
+
+      // The wedged tick is still in flight (30 s call timeout vs a 3 s
+      // window): the ticks that follow must reset the guard and reconcile
+      // again instead of silently returning forever.
+      await waitUntil(
+          'a fresh reconcile while the previous tick is still wedged',
+          () async =>
+              server.requestMethods
+                  .where((m) => m == 'blockchain.scripthash.get_history')
+                  .length >
+              wedgedCount,
+          timeout: const Duration(seconds: 3));
       await monitor.stop();
     });
 

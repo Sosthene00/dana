@@ -92,6 +92,12 @@ class ElectrumClient {
     }, onError: (Object e) {
       if (!_done.isCompleted) _done.completeError(e);
     });
+    // A socket that errors between connect() and the monitor's first
+    // `done` listener (e.g. a mid-handshake reset) would otherwise surface
+    // as an UNHANDLED async error — the 2026-11-30 test-run signature. An
+    // internal no-op listener keeps the error delivered to every real
+    // listener while never being unhandled.
+    unawaited(_done.future.then((_) {}, onError: (Object _) {}));
   }
 
   /// Connect and complete the `server.version` handshake (sent as the FIRST
