@@ -35,10 +35,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # Frigate 1.4.1's header-notification params object ({"header":{...}}) in addition to
 # the standard seq shape. Without this, every block notification kills the connection.
 # Upstream PR pending; drop this stanza once bitcoindevkit/electrum_streaming_client
-# merges a fix containing it.
+# merges a fix containing it. The pinned branch also carries the ISS-007
+# scripthash named-object typed tolerance (see [dev-dependencies] below).
 [patch."https://github.com/bitcoindevkit/electrum_streaming_client"]
 electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss007-typed-tolerance" }
-=======
 
 # Regression guard for the esc pin (card t_d38847bf): the wire-shape contract in
 # tests/iss007_typed_tolerance_propagation.rs is enforced against the SAME fork
