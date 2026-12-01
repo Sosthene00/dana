@@ -12,6 +12,7 @@ import 'package:danawallet/services/frigate_event_handler.dart';
 import 'package:danawallet/services/frigate_warning_gate.dart';
 import 'package:danawallet/services/writer_lease.dart';
 import 'package:danawallet/states/frigate_state.dart';
+import 'package:flutter/foundation.dart';
 import 'package:logger/logger.dart';
 
 /// Owns the app-side leg of the held frigate subscription (phase 2) and the
@@ -172,22 +173,10 @@ class FrigateSubscriptionController {
           await OwnedOutputsRepository.instance.getUnspentOutputs();
 
       // Single owner of the frigate event stream (one sink on the Rust side).
-      _events = createFrigateEventStream().listen((event) async {
-        // B4.3/B4.4: the catch-up bar and the unreachable banner track the
-        // subscription lifecycle (Tip/Confirmed/CaughtUp/Disconnected).
-        _frigateState.applyLifecycle(event);
-        // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
-        // LIVE tip to the caller — the fg-service wiring ships it to the
-        // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
-        // it to ChainState directly. Well-formed tips only: the B5.5 payload
-        // guard is reused so a foreign/malformed tip never crosses this seam.
-        if (event case FrigateEventDto_Tip(:final height, :final hash)
-            when FrigateState.validateTip(height, hash) == null) {
-          _onTip?.call(height);
-        }
-        await _handler.handleEvent(event);
-        await _frigateState.refresh();
-        onEventProcessed?.call();
+      // The per-event pipeline lives in [processEvent]; the listener only
+      // detaches it (the stream must never wait on a stage).
+      _events = createFrigateEventStream().listen((event) {
+        unawaited(processEvent(event));
       });
 
       await wallet.startFrigateSubscription(
@@ -224,6 +213,30 @@ class FrigateSubscriptionController {
     } finally {
       _starting = false;
     }
+  }
+
+  /// One frigate event through the full pipeline: lifecycle (bar/banner,
+  /// B4.3/B4.4), live-tip forward (B4.5), the sync-state write
+  /// ([FrigateEventHandler]), and the state refresh. Fired detached by the
+  /// stream listener above; public as the test seam for the isolate-boundary
+  /// ping contract (mirrors SyncService.handleServiceData).
+  @visibleForTesting
+  Future<void> processEvent(FrigateEventDto event) async {
+    // B4.3/B4.4: the catch-up bar and the unreachable banner track the
+    // subscription lifecycle (Tip/Confirmed/CaughtUp/Disconnected).
+    _frigateState.applyLifecycle(event);
+    // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
+    // LIVE tip to the caller — the fg-service wiring ships it to the
+    // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
+    // it to ChainState directly. Well-formed tips only: the B5.5 payload
+    // guard is reused so a foreign/malformed tip never crosses this seam.
+    if (event case FrigateEventDto_Tip(:final height, :final hash)
+        when FrigateState.validateTip(height, hash) == null) {
+      _onTip?.call(height);
+    }
+    await _handler.handleEvent(event);
+    await _frigateState.refresh();
+    onEventProcessed?.call();
   }
 
   Future<void> stop() async {
