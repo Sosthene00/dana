@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:danawallet/constants.dart';
+import 'package:danawallet/services/fg_service_ping.dart';
 import 'package:danawallet/generated/rust/frb_generated.dart';
 import 'package:danawallet/generated/rust/api/wallet.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
@@ -46,7 +47,7 @@ class SynchronizationTaskHandler extends TaskHandler {
     } catch (e) {
       Logger()
           .e('[BG] Rust library failed to initialize — stopping service: $e');
-      FlutterForegroundTask.sendDataToMain({bgKeyFatalError: true});
+      deliverToMain({bgKeyFatalError: true});
       await FlutterForegroundTask.stopService();
       return;
     }
@@ -55,7 +56,7 @@ class SynchronizationTaskHandler extends TaskHandler {
       onSyncStarted: (start, end) {
         _startHeight = start;
         _endHeight = end;
-        FlutterForegroundTask.sendDataToMain({
+        deliverToMain({
           bgKeyStartHeight: start,
           bgKeyEndHeight: end,
         });
@@ -63,10 +64,10 @@ class SynchronizationTaskHandler extends TaskHandler {
       onSyncComplete: (ok) {
         _startHeight = null;
         _endHeight = null;
-        FlutterForegroundTask.sendDataToMain({bgKeyComplete: ok});
+        deliverToMain({bgKeyComplete: ok});
       },
       onStateUpdated: (kind) async =>
-          FlutterForegroundTask.sendDataToMain({bgKeyRefresh: kind.wireName}),
+          deliverToMain({bgKeyRefresh: kind.wireName}),
     );
     unawaited(_engine!.trySync());
 
@@ -169,18 +170,17 @@ class SynchronizationTaskHandler extends TaskHandler {
         // set) — graduation must request a FULL refresh
         // (RefreshKind.full) or the balance never repaints after a
         // phase-2/history write.
-        onGraduated: () => FlutterForegroundTask.sendDataToMain(
-            {bgKeyRefresh: RefreshKind.full.wireName}),
+        onGraduated: () =>
+            deliverToMain({bgKeyRefresh: RefreshKind.full.wireName}),
         // every processed event may have changed the candidate registry —
         // the app re-reads it from the DB (B2.2) and applies the lifecycle
         // snapshot (bar/banner, B4.3/B4.4).
-        onEventProcessed: () => FlutterForegroundTask.sendDataToMain(
+        onEventProcessed: () => deliverToMain(
             {bgKeyFrigateRefresh: true, ...serviceFrigateState.snapshot()}),
         // B4.5 (defect C): the scanner's live tip must reach the main
         // isolate's ChainState — the home screen renders from ChainState,
         // which only hears the (possibly stale) blindbit poll otherwise.
-        onTip: (height) =>
-            FlutterForegroundTask.sendDataToMain({bgKeyChainTip: height}),
+        onTip: (height) => deliverToMain({bgKeyChainTip: height}),
       );
       _frigateWriter = controller;
 
@@ -222,7 +222,7 @@ class SynchronizationTaskHandler extends TaskHandler {
         _startHeight != null &&
         _endHeight != null) {
       Logger().i('[BG] sync already running, re-sending progress state');
-      FlutterForegroundTask.sendDataToMain({
+      deliverToMain({
         bgKeyStartHeight: _startHeight,
         bgKeyEndHeight: _endHeight,
       });

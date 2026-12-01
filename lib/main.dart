@@ -6,6 +6,7 @@ import 'package:danawallet/extensions/network.dart';
 import 'package:danawallet/generated/rust/frb_generated.dart';
 
 import 'package:danawallet/global_functions.dart';
+import 'package:danawallet/services/fg_service_ping.dart';
 import 'package:danawallet/services/foreground_sync_service.dart';
 import 'package:danawallet/services/frigate_subscription_controller.dart';
 import 'package:danawallet/widgets/wallet/frigate_public_warning.dart';
@@ -28,7 +29,6 @@ import 'package:danawallet/services/sync_orchestrator.dart';
 import 'package:danawallet/states/sync_progress_state.dart';
 import 'package:danawallet/states/wallet_state.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:logger/logger.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -133,17 +133,10 @@ Future<void> main() async {
       // DB instead of rescanning (B2.2), and apply the subscription
       // lifecycle snapshot it shipped (catch-up bar / unreachable banner,
       // B4.3/B4.4 — the subscription lives in the service isolate)
-      FlutterForegroundTask.addTaskDataCallback((data) {
-        if (data is Map && data[bgKeyFrigateRefresh] == true) {
-          frigateState.applySnapshot(Map<String, Object?>.from(data));
-          // t_bea8a8b8: a failed live refresh must never vanish silently —
-          // this re-read IS the unconfirmed line's live-update path (B2.2).
-          unawaited(frigateState.refresh().catchError((Object e) {
-            Logger().e('frigate: live refresh after the service ping '
-                'failed: $e');
-          }));
-        }
-      });
+      // B2.2 receiver extracted to fg_service_ping.dart (t_df65e851) —
+      // registered here, at startup, BEFORE any service writer can exist:
+      // the save flow (R11) needs the UI, which cannot run before this.
+      registerFrigatePingReceiver(frigateState);
     }
 
     if (addressRegistrationNeeded) {

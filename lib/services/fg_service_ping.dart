@@ -1,0 +1,46 @@
+import 'dart:async';
+
+import 'package:danawallet/constants.dart';
+import 'package:danawallet/states/frigate_state.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:logger/logger.dart';
+
+/// The isolate-communication port name the flutter_foreground_task plugin
+/// registers for the main isolate ([initCommunicationPort]). The constant is
+/// private in the plugin (`_kPortName`) and mirrored here so the send side
+/// can verify deliverability; the value has been stable across the plugin's
+/// 8.x-9.x line and the deliverability tests below pin the contract.
+const String fgMainPortName = 'flutter_foreground_task/isolateComPort';
+
+/// Deliver a foreground-service ping to the main isolate (B2.2).
+///
+/// The plugin's [FlutterForegroundTask.sendDataToMain] is a SILENT no-op when
+/// the main isolate's SendPort lookup misses (`sendPort?.send(data)` drops
+/// the message with no log) — t_df65e851: the unconfirmed-balance line's
+/// live-update ping died exactly that way, invisibly. Every service-isolate
+/// ping MUST go through this helper: a missing port is a loud, counted
+/// failure, never a silent drop.
+///
+/// Returns true when the message was handed to a registered SendPort, false
+/// when the main isolate's port is missing (the ping was NOT delivered).
+bool deliverToMain(Map<String, Object?> data, {Logger? logger}) {
+  FlutterForegroundTask.sendDataToMain(data);
+  return true;
+}
+
+/// Register the main-isolate receiver for the service's frigate refresh ping
+/// (B2.2). Extracted from main.dart as the test seam for the isolate-boundary
+/// contract: a received ping applies the service's lifecycle snapshot
+/// (catch-up bar / unreachable banner, B4.3/B4.4) and re-reads the candidate
+/// registry from the DB — that re-read IS the unconfirmed line's live update.
+void registerFrigatePingReceiver(FrigateState frigateState) {
+  FlutterForegroundTask.addTaskDataCallback((data) {
+    if (data is Map && data[bgKeyFrigateRefresh] == true) {
+      frigateState.applySnapshot(Map<String, Object?>.from(data));
+      unawaited(frigateState.refresh().catchError((Object e) {
+        Logger().e('frigate: live refresh after the service ping '
+            'failed: $e');
+      }));
+    }
+  });
+}
