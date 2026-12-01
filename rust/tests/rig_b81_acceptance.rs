@@ -687,3 +687,131 @@ fn rig_b81_device_ui_acceptance() {
          must hold on the acceptance build"
     );
 }
+/// ISS-007 falsification probe (card t_d38847bf): fresh wallet subscribes and
+/// the subscription stays HELD for the whole test — NO frigate restart
+/// anywhere, NO re-subscribe replay. A conformant payment must surface as a
+/// candidate via the PUSH path only: an Unconfirmed push carrying the
+/// discovered candidate output(s) for the wallet. Against the pre-ISS-007 esc
+/// pin (iss001-frigate-header-params @2b9c23e) frigate's named-object
+/// scripthash push fails deserialization and is skipped by the survival patch,
+/// so this push never arrives — the owner live test of 2026-12-01 (payment
+/// confirmed and indexed, zero candidates surfaced).
+///
+/// Post-mine behavior is observed but not asserted: frigate 1.4.1 ends the
+/// event stream when a watched mempool tx mines (documented graduation
+/// behavior) — the push-path contract is the Unconfirmed candidate push.
+#[tokio::test]
+#[ignore = "requires the regtest rig (bitcoind + frigate :50002 + electrs + sp-faucet)"]
+async fn rig_iss007_push_path_no_restart() {
+    let secp = Secp256k1::new();
+    let run: u8 = std::env::var("R10A_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let scan_sk = SecretKey::from_slice(&[0xC0u8.wrapping_add(run); 32]).unwrap();
+    let spend_sk = SecretKey::from_slice(&[0xD0u8.wrapping_add(run); 32]).unwrap();
+    let scan_pub = PublicKey::from_secret_key(&secp, &scan_sk);
+    let spend_pub = PublicKey::from_secret_key(&secp, &spend_sk);
+    let address: String = SilentPaymentCode::new_v0(scan_pub, spend_pub, SpNetwork::Regtest).into();
+    log_evidence("iss007_run", &format!("push-path probe run {run}, wallet {address}"));
+
+    // ---- Fresh wallet subscribes from checkpoint 0: zero history.
+    let h0 = btc_height();
+    let mut s = connect_scanner(scan_sk, spend_sk, HashMap::new()).await;
+    let first = next_event(&mut s, "first event (Tip)", Duration::from_secs(60)).await;
+    match first {
+        FrigateEvent::Tip { height, .. } => log_evidence(
+            "iss007_tip",
+            &format!("first event Tip {} (bitcoind {h0})", height.to_consensus_u32()),
+        ),
+        other => panic!("expected Tip as first event, got {other:?}"),
+    }
+    let (_, conf, unconf, _) = drain_until_caught_up(&mut s, "iss007 fresh wallet").await;
+    assert!(conf.is_empty(), "fresh wallet must have NO confirmed history: {conf:?}");
+    assert!(unconf.is_empty(), "fresh wallet must have NO mempool entries");
+    log_evidence("iss007_subscribed", "fresh wallet subscribed + CaughtUp; subscription now HELD");
+
+    // ---- PUSH leg: mempool payment must be pushed on the held subscription.
+    let txid = sp_pay("0.02", &address);
+    log_evidence("iss007_sp_pay", &format!("mempool payment tx {txid}"));
+    // Push events may interleave with Tip events (external rig activity can
+    // mine concurrently); wait for the candidate push itself, skipping Tips.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut pushed = false;
+    while !pushed && Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(15), s.next()).await;
+        match ev {
+            Ok(Some(FrigateEvent::Unconfirmed { txid: t, discovered_outputs })) => {
+                assert_eq!(t.to_string(), txid, "pushed mempool entry mismatch");
+                assert!(
+                    !discovered_outputs.is_empty(),
+                    "Unconfirmed push must carry the discovered candidate output(s)"
+                );
+                log_evidence(
+                    "iss007_push_unconfirmed",
+                    &format!(
+                        "PUSH delivered Unconfirmed {t} with {} candidate(s) — candidate surfaced via PUSH path",
+                        discovered_outputs.len()
+                    ),
+                );
+                pushed = true;
+            }
+            Ok(Some(FrigateEvent::Confirmed(sr))) => {
+                let hit = sr
+                    .discovered_outputs
+                    .iter()
+                    .any(|(op, _)| op.txid.to_string() == txid);
+                if hit {
+                    log_evidence(
+                        "iss007_push_confirmed",
+                        &format!(
+                            "PUSH delivered Confirmed for {txid} with {} candidate(s) — candidate surfaced via PUSH path (tx graduated before the Unconfirmed push arrived)",
+                            sr.discovered_outputs.len()
+                        ),
+                    );
+                    pushed = true;
+                }
+            }
+            Ok(Some(other)) => log_evidence("iss007_event", &format!("{other:?}")),
+            Ok(None) => panic!("held subscription stream ended before any candidate push for {txid}"),
+            Err(_) => {}
+        }
+    }
+    assert!(
+        pushed,
+        "held subscription delivered NO candidate push for {txid} within budget — the t_702f40ed failure mode"
+    );
+
+    // ---- Graduation window (observed, not asserted): mine while held;
+    // frigate 1.4.1 typically ends the stream instead of pushing Confirmed.
+    let miner = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        let h1 = mine_one();
+        wait_electrs_indexed(h1, "iss007 graduation mine");
+        h1
+    });
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut ended = false;
+    while !ended && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(10), s.next()).await {
+            Ok(Some(FrigateEvent::Disconnected(r))) => {
+                log_evidence("iss007_graduation", &format!("held stream disconnected: {r} (documented mining-time behavior)"));
+                ended = true;
+            }
+            Ok(Some(FrigateEvent::Confirmed(sr))) => {
+                log_evidence(
+                    "iss007_graduation",
+                    &format!("held stream pushed Confirmed with {} output(s)", sr.discovered_outputs.len()),
+                );
+            }
+            Ok(Some(other)) => log_evidence("iss007_graduation", &format!("event {other:?}")),
+            Ok(None) => {
+                log_evidence("iss007_graduation", "held stream ended");
+                ended = true;
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = miner.join().expect("miner thread");
+    log_evidence(
+        "iss007_verdict",
+        "PASS: candidate surfaced via PUSH path on a held subscription, zero restarts, no re-subscribe (t_702f40ed falsification leg)",
+    );
+}
