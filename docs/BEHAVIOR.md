@@ -360,6 +360,16 @@ or the rig harness cite those instead of a unit test. A rule row may cite severa
 the rule has independently testable legs; a leg with no cover is noted in the row as PARTIAL
 (a PARTIAL row is treated as UNCOVERED for the uncovered leg).
 
+**Wiring-bypass PARTIAL convention (amended 2026-12-01, test-discipline card t_75e29f24):**
+a citation whose test drives the covered component's API directly — through injected state or
+a private seam, bypassing the production caller (the composition root) — is NOT coverage of
+the wiring: the row must be marked PARTIAL with the uncovered composition leg NAMED, and a
+follow-up card filed for the composition-root contract test. A test whose outcome oracle can
+be satisfied through a recovery path (restart, re-subscribe, history replay) likewise does not
+cover the live path: the live-path acceptance legs (payment while foregrounded, graduation
+WITHOUT restart, zero re-subscribe, absolute tip equality against the rig bitcoind tip) are
+required sections in device-testing cards. Citations existing is not coverage of the wiring.
+
 Every backticked citation below is fully qualified as `path::test-name` and is checked for
 existence by the audit pass.
 
