@@ -37,4 +37,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # Upstream PR pending; drop this stanza once bitcoindevkit/electrum_streaming_client
 # merges a fix containing it.
 [patch."https://github.com/bitcoindevkit/electrum_streaming_client"]
-electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss001-frigate-header-params" }
+electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss007-typed-tolerance" }

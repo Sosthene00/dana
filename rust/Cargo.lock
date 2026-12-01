@@ -715,7 +715,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 [[package]]
 name = "electrum_streaming_client"
 version = "0.4.0"
-source = "git+https://github.com/still-gleam/electrum_streaming_client?branch=iss001-frigate-header-params#2b9c23e0a9c6356201850cbb1c544626589ff174"
+source = "git+https://github.com/still-gleam/electrum_streaming_client?branch=iss007-typed-tolerance#c5b92d76c9aef5d83f563facc12a0fff44001f02"
 dependencies = [
  "bitcoin 0.32.102",
  "futures",
