@@ -196,8 +196,11 @@ class FrigateSubscriptionController {
         ownedOutputs: ownedOutputs,
       );
       await _frigateState.refresh();
-      Logger().i(
-          'frigate subscription started from checkpoint height $startHeight (B1.2)');
+      // t_113b55d2 log-hygiene: this line must not claim success — the Rust
+      // wake guard (B1.3) may legitimately keep or supersede the held
+      // subscription, and it logs the ACTUAL effect. Requested ≠ started.
+      Logger().i('frigate subscription start requested from checkpoint height '
+          '$startHeight (B1.2) — actual effect logged Rust-side (B1.3)');
 
       // Phase 3 (B8.2 hard gate): the electrum confirmation path runs
       // whenever the frigate path runs. The frigate URL was required above,

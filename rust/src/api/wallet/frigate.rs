@@ -80,7 +80,60 @@ struct SubscriptionArgs {
     previous_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
 }
 
+/// The wallet identity a subscription is bound to: server, checkpoint and
+/// scan identity (the receiver derives from the scan key + labels, so those
+/// two pin it). A wake whose target differs from the held subscription's —
+/// a wallet reset re-subscribing from checkpoint 0, a seed restore, a
+/// re-scan, a backend URL change — is NOT a warm wake.
+#[derive(Clone, Debug, PartialEq)]
+struct WalletTarget {
+    host_url: String,
+    start_height: u32,
+    scan_key: SecretKey,
+    labels: Option<Vec<u32>>,
+}
+
+impl WalletTarget {
+    fn of(args: &SubscriptionArgs) -> Self {
+        Self {
+            host_url: args.host_url.clone(),
+            start_height: args.start_height,
+            scan_key: args.scan_key,
+            labels: args.labels.clone(),
+        }
+    }
+}
+
+/// Outcome of the B1.3 wake guard for an incoming start request.
+#[derive(Debug, PartialEq)]
+pub(crate) enum WakeDecision {
+    /// Nothing held — start a fresh subscription.
+    Start,
+    /// A subscription is held for the SAME wallet target — a warm wake;
+    /// keep it (B1.3 no-op).
+    Keep,
+    /// A subscription is held for a DIFFERENT wallet target — tear it down
+    /// and re-subscribe (wallet reset / seed-restore path, t_113b55d2).
+    Supersede,
+}
+
+/// B1.3 wake-guard decision: classify an incoming start request against the
+/// currently held subscription. A wake may only be swallowed as a no-op when
+/// the held subscription matches the requested wallet target; a reset's
+/// re-subscribe-from-0 against a subscription still held from the pre-reset
+/// checkpoint must supersede, never be silently dropped (t_113b55d2).
+fn decide_wake(held: Option<&WalletTarget>, incoming: &WalletTarget) -> WakeDecision {
+    match held {
+        None => WakeDecision::Start,
+        Some(current) if *current == *incoming => WakeDecision::Keep,
+        Some(_) => WakeDecision::Supersede,
+    }
+}
+
 struct SubscriptionState {
+    /// The wallet target the held subscription was started for — the wake
+    /// guard compares it against every incoming request (t_113b55d2).
+    target: WalletTarget,
     stop: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -104,10 +157,14 @@ lazy_static! {
 
 impl SpWallet {
     /// Start the held frigate subscription from the wallet's committed
-    /// checkpoint (B1.2). Idempotent: a wake on a wallet whose subscription is
-    /// alive does nothing observable (B1.3). The supervisor holds the
-    /// subscription across `CaughtUp` (B2.6) and re-subscribes with the same
-    /// checkpoint on any disconnect (B2.4).
+    /// checkpoint (B1.2). A wake on a wallet whose subscription is alive is
+    /// only a no-op when the wallet target is unchanged (B1.3 warm wake);
+    /// a wake with a CHANGED target — a wallet reset re-subscribing from
+    /// checkpoint 0 while the old subscription is still held (t_113b55d2),
+    /// a seed restore, a backend URL change — tears the held subscription
+    /// down and re-subscribes from the requested checkpoint. The supervisor
+    /// holds the subscription across `CaughtUp` (B2.6) and re-subscribes
+    /// with the same checkpoint on any disconnect (B2.4).
     pub async fn start_frigate_subscription(
         &self,
         host_url: String,
@@ -115,30 +172,53 @@ impl SpWallet {
         owned_outputs: Vec<OwnedOutput>,
         labels: Option<Vec<u32>>,
     ) -> Result<()> {
-        let mut state = FRIGATE_SUBSCRIPTION.lock().unwrap();
-        if let Some(current) = state.as_ref() {
-            if current.alive() {
-                info!("frigate subscription already alive; wake is a no-op (B1.3)");
-                return Ok(());
-            }
-        }
-
         let start = Height::from_consensus(start_height)?;
         let args = SubscriptionArgs {
-            host_url,
+            host_url: host_url.clone(),
             start_height: start.to_consensus_u32(),
             scan_key: self.client.scan_key(),
             receiver: self.client.receiver(),
             labels,
             previous_outputs: build_previous_outputs(owned_outputs),
         };
+        let target = WalletTarget::of(&args);
+
+        let mut state = FRIGATE_SUBSCRIPTION.lock().unwrap();
+        // Only an ALIVE held subscription participates in the wake guard; a
+        // finished/aborted one falls through to a fresh start (old B1.3
+        // semantics — the slot is overwritten either way).
+        let held = state.as_ref().filter(|s| s.alive()).map(|s| &s.target);
+        match decide_wake(held, &target) {
+            WakeDecision::Keep => {
+                let held_height = held.map(|t| t.start_height).unwrap_or_default();
+                info!(
+                    "frigate subscription already alive from checkpoint {held_height}; wake with an identical wallet target is a no-op (B1.3) — the requested re-subscribe from {start_height} was swallowed by the warm-wake guard"
+                );
+                return Ok(());
+            }
+            WakeDecision::Supersede => {
+                let held_height = held.map(|t| t.start_height).unwrap_or_default();
+                if let Some(current) = state.take() {
+                    current.stop.store(true, Ordering::Relaxed);
+                    current.task.abort();
+                }
+                info!(
+                    "frigate wake with a changed wallet target (held from checkpoint {held_height}, requested {start_height}): tearing down the held subscription and re-subscribing (wallet reset / seed-restore path, t_113b55d2)"
+                );
+            }
+            WakeDecision::Start => {}
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let task = FRIGATE_RUNTIME
             .handle()
             .spawn(supervise_subscription(args, stop.clone()));
         info!("frigate subscription held from checkpoint height {start_height}");
-        *state = Some(SubscriptionState { stop, task });
+        *state = Some(SubscriptionState {
+            target,
+            stop,
+            task,
+        });
         Ok(())
     }
 }
@@ -335,6 +415,76 @@ mod tests {
             emitted[1],
             FrigateEventDto::Disconnected { .. }
         ));
+    }
+
+    // ---- B1.3 wake-guard decision (t_113b55d2) ----
+
+    fn wallet_target(height: u32) -> WalletTarget {
+        WalletTarget {
+            host_url: "127.0.0.1:50002".to_owned(),
+            start_height: height,
+            scan_key: SecretKey::from_slice(&[0x2a; 32]).unwrap(),
+            labels: None,
+        }
+    }
+
+    /// t_113b55d2 regression: a wallet reset re-subscribes from checkpoint 0
+    /// while the fg-service isolate's subscription is still held from the
+    /// pre-reset checkpoint. The wake guard must classify this as SUPERSEDE
+    /// (tear down + re-subscribe), never as a warm-wake no-op — the no-op
+    /// swallowed the reset and nothing before the old checkpoint was ever
+    /// replayed.
+    #[test]
+    fn wake_guard_supersedes_reset_resubscribe_from_zero() {
+        let held = wallet_target(13578);
+        let incoming = wallet_target(0);
+        assert_eq!(
+            decide_wake(Some(&held), &incoming),
+            WakeDecision::Supersede,
+            "a re-subscribe from a different checkpoint must supersede the held subscription, not be swallowed (t_113b55d2)"
+        );
+    }
+
+    /// The B1.3 warm-wake no-op is preserved for an identical wallet target:
+    /// same server, checkpoint, scan key and labels.
+    #[test]
+    fn wake_guard_keeps_identical_warm_wake() {
+        let held = wallet_target(13578);
+        assert_eq!(
+            decide_wake(Some(&held), &wallet_target(13578)),
+            WakeDecision::Keep
+        );
+    }
+
+    /// Nothing held — the request starts a fresh subscription.
+    #[test]
+    fn wake_guard_starts_when_nothing_held() {
+        assert_eq!(decide_wake(None, &wallet_target(0)), WakeDecision::Start);
+    }
+
+    /// A backend URL change is a changed wallet target, not a warm wake.
+    #[test]
+    fn wake_guard_supersedes_on_server_change() {
+        let held = wallet_target(100);
+        let mut incoming = wallet_target(100);
+        incoming.host_url = "10.0.0.8:50002".to_owned();
+        assert_eq!(
+            decide_wake(Some(&held), &incoming),
+            WakeDecision::Supersede
+        );
+    }
+
+    /// A different scan key is a different wallet identity (seed restore /
+    /// different wallet) — never a warm wake, even at the same checkpoint.
+    #[test]
+    fn wake_guard_supersedes_on_wallet_identity_change() {
+        let held = wallet_target(100);
+        let mut incoming = wallet_target(100);
+        incoming.scan_key = SecretKey::from_slice(&[0x2b; 32]).unwrap();
+        assert_eq!(
+            decide_wake(Some(&held), &incoming),
+            WakeDecision::Supersede
+        );
     }
 
     /// Rig probe (NOT a unit test): on the regtest rig the subscription must

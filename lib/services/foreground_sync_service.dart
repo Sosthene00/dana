@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:danawallet/constants.dart';
+import 'package:danawallet/generated/rust/api/wallet/frigate.dart'
+    as frigate_api;
 import 'package:danawallet/services/sync_task_handler.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -134,4 +136,27 @@ class ForegroundSyncService {
     FlutterForegroundTask.sendDataToTask({bgKeyRestartFrigate: true});
     return true;
   }
+}
+
+/// Wallet-reset teardown (t_113b55d2): a wallet reset or seed restore must
+/// tear down the live frigate subscription, not leave it for the B1.3 wake
+/// guard to swallow. The subscription's Rust half lives in process-wide
+/// statics behind the fg-service isolate and SURVIVES the DB wipe; if it is
+/// still held from the pre-reset checkpoint, the new wallet's
+/// re-subscribe-from-0 is classified as a warm wake and dropped, and nothing
+/// before the old checkpoint is ever replayed while the wallet looks healthy.
+///
+/// Both legs are unconditional:
+///  - the platform foreground service is stopped regardless of the
+///    orchestrator's `_running` bookkeeping (after an app restart the
+///    orchestrator is not tracking the still-running service, and B2.1
+///    re-attach would keep the stale writer);
+///  - the Rust-held subscription is stopped from this isolate as
+///    belt-and-braces (the static is process-wide, so this kills it even if
+///    a surviving isolate's controller object lingers).
+///
+/// Idempotent: both stops no-op when there is nothing left to stop.
+Future<void> teardownFrigateSyncStack() async {
+  await ForegroundSyncService.stop();
+  await frigate_api.stopFrigateSubscription();
 }

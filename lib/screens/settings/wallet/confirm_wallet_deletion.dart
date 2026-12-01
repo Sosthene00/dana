@@ -5,6 +5,7 @@ import 'package:danawallet/states/chain_state.dart';
 import 'package:danawallet/states/contacts_state.dart';
 import 'package:danawallet/states/display_preferences_state.dart';
 import 'package:danawallet/states/home_state.dart';
+import 'package:danawallet/services/foreground_sync_service.dart';
 import 'package:danawallet/services/sync_orchestrator.dart';
 import 'package:danawallet/states/wallet_state.dart';
 import 'package:danawallet/widgets/buttons/footer/footer_button.dart';
@@ -35,6 +36,15 @@ class ConfirmWalletDeletionScreen extends StatelessWidget {
         Provider.of<DisplayPreferencesState>(context, listen: false);
 
     await orchestrator.stop();
+    // t_113b55d2: the reset must tear down the frigate subscription stack
+    // unconditionally — the Rust-held subscription survives the DB wipe in
+    // the fg-service isolate, and a subscription still held from the
+    // pre-reset checkpoint gets the new wallet's re-subscribe-from-0
+    // swallowed by the B1.3 warm-wake guard (pre-reset outputs never
+    // replayed). Orchestrator.stop() only covers a tracked running service;
+    // this covers the rest (stale service after an app restart, and the
+    // Rust static itself).
+    await teardownFrigateSyncStack();
     chainState.reset();
     await walletState.reset();
     await SettingsRepository.instance.resetAll();
