@@ -220,23 +220,43 @@ class FrigateSubscriptionController {
   /// ([FrigateEventHandler]), and the state refresh. Fired detached by the
   /// stream listener above; public as the test seam for the isolate-boundary
   /// ping contract (mirrors SyncService.handleServiceData).
+  ///
+  /// t_bea8a8b8 (device finding, 2026-12-01): the LIVE unconfirmed-balance
+  /// update rides entirely on [onEventProcessed] — the fg-service wiring
+  /// pings the main isolate ({bgKeyFrigateRefresh: true}, B2.2) and the app
+  /// re-reads the registry from the DB. A throw in any awaited stage used to
+  /// kill the pipeline body BEFORE the ping (an async listener body has no
+  /// error route: the failure escaped to the zone unhandled — invisible in
+  /// release logcat), so the unconfirmed line never went live even though
+  /// the candidate row was committed. Contract now: a stage failure is
+  /// contained, logged loudly, and the ping STILL fires — the write of this
+  /// event may already be committed, and the main isolate's re-read is the
+  /// only thing that makes it visible. The stream itself keeps running
+  /// (B2.6 semantics: one failed event never ends the mempool leg).
   @visibleForTesting
   Future<void> processEvent(FrigateEventDto event) async {
-    // B4.3/B4.4: the catch-up bar and the unreachable banner track the
-    // subscription lifecycle (Tip/Confirmed/CaughtUp/Disconnected).
-    _frigateState.applyLifecycle(event);
-    // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
-    // LIVE tip to the caller — the fg-service wiring ships it to the
-    // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
-    // it to ChainState directly. Well-formed tips only: the B5.5 payload
-    // guard is reused so a foreign/malformed tip never crosses this seam.
-    if (event case FrigateEventDto_Tip(:final height, :final hash)
-        when FrigateState.validateTip(height, hash) == null) {
-      _onTip?.call(height);
+    try {
+      // B4.3/B4.4: the catch-up bar and the unreachable banner track the
+      // subscription lifecycle (Tip/Confirmed/CaughtUp/Disconnected).
+      _frigateState.applyLifecycle(event);
+      // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
+      // LIVE tip to the caller — the fg-service wiring ships it to the
+      // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
+      // it to ChainState directly. Well-formed tips only: the B5.5 payload
+      // guard is reused so a foreign/malformed tip never crosses this seam.
+      if (event case FrigateEventDto_Tip(:final height, :final hash)
+          when FrigateState.validateTip(height, hash) == null) {
+        _onTip?.call(height);
+      }
+      await _handler.handleEvent(event);
+      await _frigateState.refresh();
+    } catch (e, st) {
+      Logger().e('frigate: event pipeline failed for ${event.runtimeType} '
+          '— the event is NOT lost (writes committed so far stand), the '
+          'live-update ping below still fires: $e\n$st');
+    } finally {
+      onEventProcessed?.call();
     }
-    await _handler.handleEvent(event);
-    await _frigateState.refresh();
-    onEventProcessed?.call();
   }
 
   Future<void> stop() async {

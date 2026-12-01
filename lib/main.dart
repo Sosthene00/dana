@@ -136,7 +136,12 @@ Future<void> main() async {
       FlutterForegroundTask.addTaskDataCallback((data) {
         if (data is Map && data[bgKeyFrigateRefresh] == true) {
           frigateState.applySnapshot(Map<String, Object?>.from(data));
-          unawaited(frigateState.refresh());
+          // t_bea8a8b8: a failed live refresh must never vanish silently —
+          // this re-read IS the unconfirmed line's live-update path (B2.2).
+          unawaited(frigateState.refresh().catchError((Object e) {
+            Logger().e('frigate: live refresh after the service ping '
+                'failed: $e');
+          }));
         }
       });
     }
