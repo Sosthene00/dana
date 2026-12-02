@@ -93,6 +93,21 @@ Future<void> main() async {
 
   await precacheImages();
 
+  // F-coldstart (t_71c0301f): register the B2.2 service-ping receiver
+  // UNCONDITIONALLY at startup on Android — never inside the walletLoaded
+  // branch. A main isolate that boots wallet-less (fresh install, post
+  // data-clear, intro screen) never enters that branch; without a receiver
+  // every service->main frigate-refresh ping is dropped receive-side for
+  // the isolate's lifetime (send side is healthy: deliverToMain finds a
+  // registered SendPort), so the unconfirmed line never renders live after
+  // the user creates a wallet in the same process. The callback only
+  // reacts to bgKeyFrigateRefresh pings, so it is inert until a wallet
+  // exists — B2.2: registered at startup, BEFORE any service writer can
+  // exist; the save flow (R11) needs the UI, which cannot run before this.
+  if (Platform.isAndroid) {
+    registerFrigatePingReceiver(frigateState);
+  }
+
   final bool walletLoaded;
   try {
     walletLoaded = await walletState.initialize();
@@ -128,16 +143,9 @@ Future<void> main() async {
     // isolate is the writer.
     frigateState.refresh();
     unawaited(startFrigateAppSide(frigateController));
-    if (Platform.isAndroid) {
-      // the service wrote sync state — re-read the registry/balance from the
-      // DB instead of rescanning (B2.2), and apply the subscription
-      // lifecycle snapshot it shipped (catch-up bar / unreachable banner,
-      // B4.3/B4.4 — the subscription lives in the service isolate)
-      // B2.2 receiver extracted to fg_service_ping.dart (t_df65e851) —
-      // registered here, at startup, BEFORE any service writer can exist:
-      // the save flow (R11) needs the UI, which cannot run before this.
-      registerFrigatePingReceiver(frigateState);
-    }
+    // The B2.2 task-data receiver is registered above, at startup, BEFORE
+    // the wallet branch (F-coldstart t_71c0301f) — a wallet-less boot must
+    // still receive service->main pings for the isolate's lifetime.
 
     if (addressRegistrationNeeded) {
       landingPage = const RegisterDanaAddressScreen();
