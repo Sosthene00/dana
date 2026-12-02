@@ -115,7 +115,9 @@ class OwnedOutputsRepository {
   /// candidate anyway and the sats stayed invisible (FK 787 regression).
   Future<bool> insertOutput({
     required OwnedOutput output,
+    Logger? logger,
   }) async {
+    final log = logger ?? Logger();
     final db = await _db;
     try {
       Uint8List? label;
@@ -137,8 +139,19 @@ class OwnedOutputsRepository {
       ]);
       return rowid > 0;
     } catch (e) {
-      Logger().e("Failed to insert output: $e");
-      Logger().e("Output: ${output.toString()}");
+      if (e.toString().contains('UNIQUE constraint failed')) {
+        // F-coldstart secondary (t_71c0301f): a replayed graduation
+        // re-delivers an outpoint already owned — INSERT OR FAIL threw
+        // UNIQUE constraint failed, which is the B3.4 dedupe doing its
+        // job (exactly-once held), not a write failure. Frozen-mempool
+        // payments replay on every re-subscribe, so this was E-level
+        // noise on every replay. INFO, with the reason.
+        log.i('insertOutput: outpoint ${output.outpoint} already owned '
+            '— B3.4 dedupe (exactly-once held), not an error');
+      } else {
+        log.e("Failed to insert output: $e");
+        log.e("Output: ${output.toString()}");
+      }
       return false;
     }
   }
