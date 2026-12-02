@@ -37,8 +37,21 @@ class SettingsRepository {
   static final instance = SettingsRepository._();
 
   Future<void> resetAll() async {
+    // R15 (owner ruling 2026-12-02, t_ec217a9a): the chain-backend config
+    // surface is cleared WITH the wallet. Before R15 the frigate keys
+    // survived the wipe and the R13 derivation silently re-selected the
+    // frigate backend for the NEW wallet from the surviving URL — for a URL
+    // declared public (B5.2) that re-doxxes the fresh wallet to the same
+    // instance with zero user-visible setup steps. Post-reset the app is
+    // back at the B1.1 blindbit default; any frigate backend requires
+    // deliberate re-setup. The B8.4 disclosure record (FrigateDisclosure-
+    // Repository) is a different store and still survives reset by design.
     await prefs.clear(allowList: {
       _keyBlindbitUrl,
+      _keyChainBackend,
+      _keyFrigateUrl,
+      _keyFrigatePublic,
+      _keyFrigateElectrumUrl,
       _keyDustLimit,
       _keyFiatCurrency,
       _keyBlockExplorerUrl,

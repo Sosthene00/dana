@@ -1,6 +1,17 @@
 # Dana Wallet — Frigate Backend Behavior Specification
 
-**Status: v1.4 (2026-11-26) — OWNER RULING R14: ONE shared sync checkpoint. Verbatim ruling:
+**Status: v1.5 (2026-12-02) — OWNER RULING R15: wallet wipe resets the chain-backend config
+surface to the factory default. Verbatim ruling (2026-12-02): "wiping the wallet must reset the
+chain backend setting to default" — owner clarification the same day confirms the FULL clear as
+the safe default: reset clears the committed backend selection, the frigate URL, the
+public/private declaration AND the `frigateelectrumurl` override together with the wallet, so
+the R13 derivation cannot silently re-select frigate for the NEW wallet from a surviving URL (a
+URL declared public would re-doxx the fresh wallet to the same instance with zero user-visible
+setup steps). Post-reset the app is back at the B1.1 blindbit default and the next sync start
+resolves it without an app restart; any frigate backend requires deliberate re-setup
+(B5.1-B5.2). The B8.4 disclosure record still survives reset by design (privacy ledger, never
+cleared). B1.1 amended below. Earlier status: v1.4 (2026-11-26) — OWNER RULING R14: ONE shared
+sync checkpoint. Verbatim ruling:
 "we should assume that whatever height is synced with one is ok with the other." B1.4/B1.5
 amended, B1.6 added: the frigate path ADVANCES the shared `lastscan` checkpoint monotonically
 (Confirmed blkheights; CaughtUp → last seen Tip) — a backend switch never rewinds it.
@@ -61,6 +72,14 @@ branch cut from `dev`.
 
 - **B1.1** Blindbit remains the default backend. Its wake-cycle one-shot scan
   (`lastscan` vs tip, batch history) is blindbit's shape and is unchanged by this restart.
+  (Owner ruling R15, 2026-12-02: the R13 derivation — "frigate URL configured, backend never
+  committed: the default resolves to the frigate backend" — is WALLET-SCOPED config that the
+  wallet wipe resets: reset clears the committed selection, the frigate URL, the public/private
+  declaration and the `frigateelectrumurl` override, so post-reset fresh state has no frigate
+  URL, the derivation cannot re-select frigate, and the default is blindbit again. A surviving
+  URL must never silently re-attach a NEW wallet to a frigate instance — for a publicly
+  declared URL that is a silent re-doxx. The B8.4 disclosure record is not part of this surface
+  and survives reset by design.)
 - **B1.2** The frigate backend is **subscription-driven end to end**. There is NO Dana-initiated
   batch scan on the frigate path: no wake probe, no `lastscan`-vs-tip comparison, no
   scan-range loop. One held subscription with `start_height` = the wallet's committed
@@ -375,7 +394,7 @@ existence by the audit pass.
 
 | Rule | Covering test (file::name) |
 | --- | --- |
-| B1.1 | `test/services/sync_engine_backend_gate_test.dart::blindbit committed (positive control): the heartbeat scans` (blindbit wake-cycle scan shape unchanged) + `test/services/sync_engine_backend_gate_test.dart::nothing configured: the default resolves to blindbit and the heartbeat walks the blindbit wake-cycle scan` (backend-default selection leg: fresh state with no committed backend selects and commits blindbit) + `test/services/sync_engine_backend_gate_test.dart::frigate URL configured, backend never committed: the default resolves to the frigate backend (R13: the frigate URL is the electrum-compatible backend)` (default derivation keeps a configured frigate URL active) |
+| B1.1 | `test/services/sync_engine_backend_gate_test.dart::blindbit committed (positive control): the heartbeat scans` (blindbit wake-cycle scan shape unchanged) + `test/services/sync_engine_backend_gate_test.dart::nothing configured: the default resolves to blindbit and the heartbeat walks the blindbit wake-cycle scan` (backend-default selection leg: fresh state with no committed backend selects and commits blindbit) + `test/services/sync_engine_backend_gate_test.dart::frigate URL configured, backend never committed: the default resolves to the frigate backend (R13: the frigate URL is the electrum-compatible backend)` (default derivation keeps a configured frigate URL active for the LIVE wallet; wallet-scoped since R15 — a wipe clears the URL, see next leg) + `test/services/wallet_reset_backend_config_test.dart::wallet wipe clears the chain-backend config surface (R15): committed selection, frigate URL, declaration, electrum override` (R15: resetAll clears the whole chain-backend config surface) + `test/services/wallet_reset_backend_config_test.dart::post-reset fresh state with no URL derives blindbit — mirror of the B1.1 gate leg against the R13 frigate derivation` (post-reset default selection: blindbit) |
 | B1.2 | `test/services/sync_engine_backend_gate_test.dart::frigate committed: one heartbeat does no blindbit work` |
 | B1.3 | `test/services/sync_task_handler_wake_test.dart::wake while idle and lastscan stale: the trigger runs a fresh scan cycle` (fresh-work branch: the wake runs a scan cycle and ships the lifecycle to the main isolate) + `test/services/sync_task_handler_wake_test.dart::wake on an already-current tip: the cycle no-ops, no rescan` (no-op branch) + `test/services/sync_task_handler_wake_test.dart::wake while a sync is in flight: progress state re-sent, no rescan` + `test/services/sync_task_handler_wake_test.dart::frigate backend committed: a wake does no blindbit work (B1.2/B1.3)` |
 | B1.4 | PARTIAL — `test/services/sync_engine_backend_gate_test.dart::frigate committed: one heartbeat does no blindbit work` (no scan-range/DB write on the frigate heartbeat path; R14 amended: the frigate path's ONLY checkpoint write is the monotonic advance, covered by B1.6) + `test/repositories/frigate_candidates_test.dart::candidate rows never appear in owned_outputs` |
