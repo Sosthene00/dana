@@ -10,8 +10,10 @@ import 'package:logger/logger.dart';
 /// The isolate-communication port name the flutter_foreground_task plugin
 /// registers for the main isolate ([initCommunicationPort]). The constant is
 /// private in the plugin (`_kPortName`) and mirrored here so the send side
-/// can verify deliverability; the value has been stable across the plugin's
-/// 8.x-9.x line and the deliverability tests pin the contract.
+/// can verify deliverability; the mirror matches the plugin's constant at
+/// 9.2.1/9.2.2 (verified in the pub cache) and the deliverability tests pin
+/// the contract — if a future plugin release moves its private constant,
+/// the mirror (and the port registration it must equal) breaks loudly here.
 const String fgMainPortName = 'flutter_foreground_task/isolateComPort';
 
 /// Deliver a foreground-service ping to the main isolate (B2.2).
