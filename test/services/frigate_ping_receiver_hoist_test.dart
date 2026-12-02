@@ -42,7 +42,12 @@ void main() {
 
   test('the registration is NOT inside the walletLoaded branch', () {
     final branchStart = mainDotDart.indexOf('if (walletLoaded)');
-    final branchEnd = mainDotDart.indexOf('} else {', branchStart);
+    // The wallet branch's closing else is the OUTER one at two-space
+    // indent ('\n  } else {'); the inner addressRegistrationNeeded else
+    // sits at four-space indent — dsh review (t_71c0301f): searching for
+    // the bare '}' + ' else' marker lands on the inner else first and
+    // under-covers the branch, so anchor on the indent.
+    final branchEnd = mainDotDart.indexOf('\n  } else {', branchStart);
     expect(branchEnd, greaterThan(branchStart),
         reason: 'walletLoaded branch shape changed — re-pin this test');
     final branchBody = mainDotDart.substring(branchStart, branchEnd);
