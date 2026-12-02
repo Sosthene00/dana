@@ -69,14 +69,39 @@ pub fn create_frigate_event_stream(s: StreamSink<FrigateEventDto>) {
     *stream_sink = Some(s);
 }
 
+/// Test-only tap: rig/acceptance tests observe the forwarded DTOs (the FRB
+/// sink does not exist outside the app).
+#[cfg(test)]
+lazy_static! {
+    static ref TEST_EVENT_TAP:
+        Mutex<Option<futures::channel::mpsc::UnboundedSender<FrigateEventDto>>> =
+        Mutex::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_event_tap(
+    tap: Option<futures::channel::mpsc::UnboundedSender<FrigateEventDto>>,
+) {
+    *TEST_EVENT_TAP.lock().unwrap() = tap;
+}
+
 pub(crate) fn send_frigate_event(event: FrigateEventDto) -> anyhow::Result<()> {
-    let stream_sink = FRIGATE_EVENT_STREAM_SINK
-        .try_lock()
-        .map_err(|_| anyhow::Error::msg("frigate event stream sink busy"))?;
-    match stream_sink.as_ref() {
-        Some(sink) => sink
-            .add(event)
-            .map_err(|_| anyhow::Error::msg("error while sending frigate event".to_string())),
-        None => Err(anyhow::Error::msg("frigate event stream sink not available".to_string())),
+    let result = {
+        let stream_sink = FRIGATE_EVENT_STREAM_SINK
+            .try_lock()
+            .map_err(|_| anyhow::Error::msg("frigate event stream sink busy"))?;
+        match stream_sink.as_ref() {
+            Some(sink) => sink
+                .add(event.clone())
+                .map_err(|_| anyhow::Error::msg("error while sending frigate event".to_string())),
+            None => Err(anyhow::Error::msg(
+                "frigate event stream sink not available".to_string(),
+            )),
+        }
+    };
+    #[cfg(test)]
+    if let Some(tap) = TEST_EVENT_TAP.lock().unwrap().as_ref() {
+        let _ = tap.unbounded_send(event);
     }
+    result
 }

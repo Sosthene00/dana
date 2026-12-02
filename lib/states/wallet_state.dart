@@ -203,6 +203,12 @@ class WalletState extends ChangeNotifier {
     // owned outputs should be deleted automatically, but we do it explicitly to be sure
     await ownedOutputsRepository.reset();
 
+    // per-wallet derived candidate state must not survive a reset either:
+    // a reset wallet inheriting the previous wallet's frigate_candidates
+    // rows is a ghost balance the moment the replay's graduation consumes
+    // them (t_845f1919 owner-device DB pull).
+    await FrigateCandidatesRepository.instance.reset();
+
     // the sync service will handle setting the lastSync to the birthday height
     await walletRepository.saveLastSync(null);
 

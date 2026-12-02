@@ -42,6 +42,13 @@ where
     S: Stream<Item = frigate_scanner::FrigateEvent> + Unpin,
     F: FnMut(FrigateEventDto),
 {
+    // Replay-progress instrumentation (t_845f1919): a stalled scan must be
+    // observable in logcat — the owner-device wedge showed a `scan from 0`
+    // followed by silence at ~100% CPU, indistinguishable from a slow scan
+    // without progress lines. The first receipt and every 50th are logged,
+    // plus a summary at `CaughtUp`.
+    let started = std::time::Instant::now();
+    let mut confirmed_receipts: u64 = 0;
     while let Some(event) = events.next().await {
         match event {
             frigate_scanner::FrigateEvent::Disconnected(reason) => {
@@ -52,6 +59,24 @@ where
                     reason.clone(),
                 )));
                 return PumpOutcome::Disconnected(reason);
+            }
+            frigate_scanner::FrigateEvent::Confirmed(ref result) => {
+                confirmed_receipts += 1;
+                if confirmed_receipts == 1 || confirmed_receipts.is_multiple_of(50) {
+                    info!(
+                        "frigate history progress: {confirmed_receipts} confirmed receipt(s) replayed, latest at height {} ({:?} since subscribe)",
+                        result.blkheight.to_consensus_u32(),
+                        started.elapsed()
+                    );
+                }
+                emit(map_frigate_event(event));
+            }
+            frigate_scanner::FrigateEvent::CaughtUp => {
+                info!(
+                    "frigate history progress: caught up — {confirmed_receipts} confirmed receipt(s) replayed in {:?}",
+                    started.elapsed()
+                );
+                emit(map_frigate_event(event));
             }
             other => emit(map_frigate_event(other)),
         }
@@ -183,30 +208,54 @@ impl SpWallet {
         };
         let target = WalletTarget::of(&args);
 
-        let mut state = FRIGATE_SUBSCRIPTION.lock().unwrap();
-        // Only an ALIVE held subscription participates in the wake guard; a
-        // finished/aborted one falls through to a fresh start (old B1.3
-        // semantics — the slot is overwritten either way).
-        let held = state.as_ref().filter(|s| s.alive()).map(|s| &s.target);
-        match decide_wake(held, &target) {
-            WakeDecision::Keep => {
-                let held_height = held.map(|t| t.start_height).unwrap_or_default();
-                info!(
-                    "frigate subscription already alive from checkpoint {held_height}; wake with an identical wallet target is a no-op (B1.3) — the requested re-subscribe from {start_height} was swallowed by the warm-wake guard"
-                );
-                return Ok(());
-            }
-            WakeDecision::Supersede => {
-                let held_height = held.map(|t| t.start_height).unwrap_or_default();
-                if let Some(current) = state.take() {
-                    current.stop.store(true, Ordering::Relaxed);
-                    current.task.abort();
+        // Decide + tear down under the lock; the bounded wait for the old
+        // supervisor's termination happens OUTSIDE — the MutexGuard is not
+        // Send, and the wait must not hold the slot lock anyway.
+        let old_task: Option<tokio::task::JoinHandle<()>> = {
+            let mut state = FRIGATE_SUBSCRIPTION.lock().unwrap();
+            // Only an ALIVE held subscription participates in the wake guard; a
+            // finished/aborted one falls through to a fresh start (old B1.3
+            // semantics — the slot is overwritten either way).
+            let held = state.as_ref().filter(|s| s.alive()).map(|s| &s.target);
+            match decide_wake(held, &target) {
+                WakeDecision::Keep => {
+                    let held_height = held.map(|t| t.start_height).unwrap_or_default();
+                    info!(
+                        "frigate subscription already alive from checkpoint {held_height}; wake with an identical wallet target is a no-op (B1.3) — the requested re-subscribe from {start_height} was swallowed by the warm-wake guard"
+                    );
+                    return Ok(());
                 }
-                info!(
-                    "frigate wake with a changed wallet target (held from checkpoint {held_height}, requested {start_height}): tearing down the held subscription and re-subscribing (wallet reset / seed-restore path, t_113b55d2)"
-                );
+                WakeDecision::Supersede => {
+                    let held_height = held.map(|t| t.start_height).unwrap_or_default();
+                    info!(
+                        "frigate wake with a changed wallet target (held from checkpoint {held_height}, requested {start_height}): tearing down the held subscription and re-subscribing (wallet reset / seed-restore path, t_113b55d2)"
+                    );
+                    state.take().map(|mut current| {
+                        current.stop.store(true, Ordering::Relaxed);
+                        current.task.abort();
+                        current.task
+                    })
+                }
+                WakeDecision::Start => None,
             }
-            WakeDecision::Start => {}
+        };
+        if let Some(old_task) = old_task {
+            // The old supervisor's scanner worker and its client connection
+            // should be gone BEFORE the new subscription starts: a worker
+            // still being cancelled holds its socket while the new scan
+            // replays (t_845f1919 wedge discrimination). Bounded wait —
+            // abort lands at the worker's next await point, so termination
+            // is best-effort, not a hard guarantee; a stuck teardown is
+            // logged loudly, not fatal (a duplicate SpSubscribe for the
+            // same scan key is handled by the server as a replacement).
+            match tokio::time::timeout(Duration::from_secs(5), old_task).await {
+                Ok(_) => info!(
+                    "frigate supersede: old supervisor terminated cleanly before re-subscribe"
+                ),
+                Err(_) => warn!(
+                    "frigate supersede: old supervisor did not terminate within 5s; continuing (abort was requested)"
+                ),
+            }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -214,11 +263,10 @@ impl SpWallet {
             .handle()
             .spawn(supervise_subscription(args, stop.clone()));
         info!("frigate subscription held from checkpoint height {start_height}");
-        *state = Some(SubscriptionState {
-            target,
-            stop,
-            task,
-        });
+        // Last-writer-wins on the slot: between the teardown above and this
+        // re-lock a concurrent wake could interleave; single-writer on the
+        // Dart side makes that theoretical today (t_845f1919).
+        *FRIGATE_SUBSCRIPTION.lock().unwrap() = Some(SubscriptionState { target, stop, task });
         Ok(())
     }
 }
@@ -552,5 +600,145 @@ mod tests {
             Ok(Some(ev)) => info!("RIG PROBE: event after CaughtUp: {ev:?} — subscription held (B2.6)"),
             Ok(None) => panic!("subscription dropped after CaughtUp (B2.6 violation)"),
         }
+    }
+
+    // ---- t_845f1919: reset supersede → scan-from-0 must not wedge ----
+
+    /// bitcoin-cli against the regtest rig (test-only helper).
+    fn btc_cli(args: &[&str]) -> String {
+        let out = std::process::Command::new("bitcoin-cli")
+            .arg("-datadir=/home/hermes/regtest-frigate/bitcoind")
+            .args(args)
+            .output()
+            .expect("bitcoin-cli spawn");
+        assert!(
+            out.status.success(),
+            "bitcoin-cli {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Wait for the next `CaughtUp` on the test tap, failing with a bounded,
+    /// explicit error. The pre-fix wedge shows up as a stall: no events at
+    /// all, ~100% CPU, no CaughtUp (t_845f1919).
+    async fn next_caught_up(
+        rx: &mut futures::channel::mpsc::UnboundedReceiver<FrigateEventDto>,
+        per_event_budget: std::time::Duration,
+        label: &str,
+    ) {
+        loop {
+            match tokio::time::timeout(per_event_budget, rx.next()).await {
+                Err(_) => panic!(
+                    "{label}: no event within {per_event_budget:?} — scan stalled (t_845f1919 wedge)"
+                ),
+                Ok(None) => panic!("{label}: event stream ended before CaughtUp"),
+                Ok(Some(dto)) => match dto {
+                    FrigateEventDto::CaughtUp => {
+                        info!("RIG t_845f1919: {label}: CaughtUp");
+                        return;
+                    }
+                    FrigateEventDto::Disconnected { reason } => {
+                        panic!("{label}: disconnected before CaughtUp: {reason}")
+                    }
+                    other => info!("RIG t_845f1919: {label}: event {other:?}"),
+                },
+            }
+        }
+    }
+
+    /// t_845f1919 regression (rig, NOT a unit test): the wallet-reset
+    /// supersede — teardown of the held subscription + re-subscribe from 0
+    /// IN THE SAME PROCESS — must reach `CaughtUp`. Owner-device evidence
+    /// (ae8520ab): the pre-fix from-0 leg wedges at ~100% CPU with zero
+    /// progress for 17+ minutes, while a FRESH process doing the identical
+    /// subscribe-from-0 completes in ~240 ms — the hang is bound to
+    /// post-teardown in-process state.
+    ///
+    /// Run on the code host with the rig up:
+    ///   cargo test --lib rig_reset_supersede -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "requires the regtest rig (frigate on 127.0.0.1:50002, sp-pay, bitcoind)"]
+    async fn rig_reset_supersede_catches_up_in_process() {
+        use crate::api::structs::network::Network as ApiNetwork;
+        use crate::api::wallet::{ApiScanKey, ApiSpendKey};
+        use crate::stream::set_test_event_tap;
+        use spdk_wallet::client::SpendKey;
+
+        let _ = simplelog::WriteLogger::init(
+            log::LevelFilter::Info,
+            simplelog::Config::default(),
+            std::io::stdout(),
+        );
+
+        // Wallet identity: reuse the rig_b81-funded wallets so the from-0
+        // replay has CONFIRMED, already-indexed history (production repro:
+        // the wedged replay carried 1 receipt). R84_RUN selects which
+        // funded run key; funding a fresh key here would lag frigate's
+        // index and replay zero history.
+        let run: u8 = std::env::var("R84_RUN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let scan_sk = SecretKey::from_slice(&[0xA0u8.wrapping_add(run); 32]).unwrap();
+        let spend_sk = SecretKey::from_slice(&[0xB0u8.wrapping_add(run); 32]).unwrap();
+
+        let miner_addr = btc_cli(&["-rpcwallet=miner", "getnewaddress", "", "bech32"]);
+        btc_cli(&["-rpcwallet=miner", "generatetoaddress", "1", &miner_addr]);
+        let tip: u32 = btc_cli(&["getblockcount"]).parse().expect("tip height");
+        info!("RIG t_845f1919: rig_b81 wallet (run {run}), mined to tip {tip}");
+
+        // Observe the forwarded DTOs via the test tap (no FRB sink here).
+        let (tap_tx, mut tap_rx) = futures::channel::mpsc::unbounded::<FrigateEventDto>();
+        set_test_event_tap(Some(tap_tx));
+
+        let wallet = SpWallet::new(
+            ApiScanKey(scan_sk),
+            ApiSpendKey(SpendKey::Secret(spend_sk)),
+            ApiNetwork::Regtest,
+        )
+        .expect("wallet");
+
+        // Leg 1 (pre-reset): subscription held from the current tip — must
+        // catch up (production: 160 ms tail scan, then held).
+        wallet
+            .start_frigate_subscription("127.0.0.1:50002".to_owned(), tip, vec![], None)
+            .await
+            .expect("pre-reset subscription");
+        next_caught_up(
+            &mut tap_rx,
+            std::time::Duration::from_secs(60),
+            "pre-reset (held from tip)",
+        )
+        .await;
+
+        // Leg 2 (reset): supersede → re-subscribe from 0 IN THE SAME
+        // PROCESS. This is where production wedges; a fresh process doing
+        // the identical subscribe-from-0 completes in ~240 ms.
+        wallet
+            .start_frigate_subscription("127.0.0.1:50002".to_owned(), 0, vec![], None)
+            .await
+            .expect("reset re-subscribe from 0");
+        // A hypothetical regression of decide_wake to Keep would still see
+        // CaughtUp here (from the still-held tip subscription) — assert the
+        // supersede actually took: the slot now holds a from-0 target.
+        {
+            let state = FRIGATE_SUBSCRIPTION.lock().unwrap();
+            let held = state.as_ref().expect("slot holds the new subscription");
+            assert_eq!(
+                held.target.start_height, 0,
+                "supersede must re-subscribe from 0"
+            );
+        }
+
+        next_caught_up(
+            &mut tap_rx,
+            std::time::Duration::from_secs(60),
+            "post-reset scan-from-0",
+        )
+        .await;
+
+        set_test_event_tap(None);
+        info!("RIG t_845f1919: supersede + scan-from-0 caught up in-process — no wedge");
     }
 }
