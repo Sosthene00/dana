@@ -10,6 +10,7 @@ import 'package:danawallet/generated/rust/api/structs/amount.dart';
 import 'package:danawallet/data/models/recorded_transaction.dart';
 import 'package:danawallet/global_functions.dart';
 import 'package:danawallet/screens/home/user_overview.dart';
+import 'package:danawallet/screens/wallet/funding_gate.dart';
 import 'package:danawallet/widgets/sheets/app_bottom_sheet_shell.dart';
 import 'package:danawallet/widgets/wallet/unconfirmed_balance_line.dart';
 import 'package:danawallet/widgets/sheets/sheet_handle_bar.dart';
@@ -622,13 +623,15 @@ class WalletScreenState extends State<WalletScreen> {
 
     Amount amount = walletState.amount + walletState.unconfirmedChange;
 
-    // Check if balance is zero
-    bool isBalanceZero = amount.field0 == BigInt.zero;
     // Check if there's transaction history
     bool hasTransactionHistory = walletState.transactions.isNotEmpty;
 
-    // Show funding screen only if balance is zero AND there's no transaction history
-    bool showFundingScreen = isBalanceZero && !hasTransactionHistory;
+    // Show funding screen only while the wallet is empty: zero balance, no
+    // transaction history and no pending frigate candidates (F-fundscreen:
+    // an unconfirmed push is wallet activity — the main screen renders it
+    // through the B4.1 unconfirmed balance line).
+    bool showFundingScreen = showsFundingScreen(
+        amount, hasTransactionHistory, frigateState.pendingBalanceSat);
 
     return MainScreenSkeleton(
       appBar: buildAppBar(youContact, walletState.network.toColor),
