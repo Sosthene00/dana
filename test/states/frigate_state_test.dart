@@ -187,19 +187,151 @@ void main() {
           reason: 'mempool events never touch the progress bar (B4.3)');
     });
 
+    test('t_c38a2872: a live Tip after CaughtUp does NOT re-show the bar', () {
+      // Real scanner grammar (t_c38a2872): CaughtUp fires ONCE per
+      // subscription. A later Tip is a LIVE tip advance on a caught-up
+      // subscription, not a new catch-up — showing the bar here wedges it
+      // spinning forever (the owner's graduation finding).
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      expect(state.catchUpBarVisible, isFalse);
+
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 17970, hash: _tipHashB));
+      expect(state.catchUpBarVisible, isFalse,
+          reason: 'a post-catch-up Tip is a live tip, not catch-up (B4.3 '
+              'tracks subscription catch-up ONLY)');
+      expect(state.catchUpProgress, isNull);
+    });
+
+    test(
+        't_c38a2872: the owner graduation sequence (Confirmed then Tip) '
+        'never shows the bar after CaughtUp', () {
+      // The device-captured order at graduation: the confirmed receipt's
+      // Confirmed event arrives BEFORE the new block's Tip (script-hash
+      // notification precedes the header notification), and _tipHeight was
+      // reset at CaughtUp. Neither event may re-show the bar.
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 17969, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      expect(state.catchUpBarVisible, isFalse);
+
+      state.applyLifecycle(const FrigateEventDto.confirmed(
+          blkheight: 17970, blkhash: _tipHashB, foundOutputs: []));
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 17970, hash: _tipHashB));
+      expect(state.catchUpBarVisible, isFalse,
+          reason: 'graduation on a caught-up subscription never re-shows '
+              'the B4.3 bar');
+    });
+
+    test('t_c38a2872: a Confirmed after CaughtUp does not re-show the bar', () {
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+
+      state.applyLifecycle(const FrigateEventDto.confirmed(
+          blkheight: 450, blkhash: _tipHashA, foundOutputs: []));
+      expect(state.catchUpBarVisible, isFalse,
+          reason: 'a live confirmation is not catch-up progress (B4.3)');
+      expect(state.catchUpProgress, isNull);
+    });
+
+    test(
+        't_c38a2872: Disconnected re-arms catch-up — the B2.4 re-subscribe '
+        'replay shows the bar again, and CaughtUp hides it', () {
+      // Every supervisor re-subscribe (B2.4) is preceded by a Dart-visible
+      // Disconnected (explicit, or synthesized at stream end). The replay's
+      // fresh Tip is genuine catch-up again.
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      state.applyLifecycle(
+          const FrigateEventDto.disconnected(reason: 'connection reset'));
+
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      expect(state.catchUpBarVisible, isTrue);
+      expect(state.catchUpProgress, isNull,
+          reason: 'never interpolated across replays');
+
+      state.applyLifecycle(const FrigateEventDto.confirmed(
+          blkheight: 450, blkhash: _tipHashA, foundOutputs: []));
+      expect(state.catchUpProgress, closeTo(0.5, 1e-9));
+
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      expect(state.catchUpBarVisible, isFalse);
+      expect(state.catchUpProgress, isNull);
+    });
+
+    test(
+        't_c38a2872: a failed start (markUnreachable) also re-arms '
+        'catch-up tracking', () {
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      // start() failed (B4.4): no live subscription, so "caught up" is
+      // meaningless — the next successful start's replay must show the bar.
+      state.markUnreachable();
+
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      expect(state.catchUpBarVisible, isTrue,
+          reason: 'the next subscription catch-up is tracked again');
+    });
+
     test('a new history replay (re-subscribe) starts a fresh indeterminate bar',
         () {
+      // t_c38a2872: the real wire grammar puts a Disconnected before every
+      // re-subscribe (the pump emits it explicitly or synthesizes it at
+      // stream end, B2.4/B4.4) — without it the replay Tip would be
+      // indistinguishable from a live tip advance.
       state.applyLifecycle(
           const FrigateEventDto.tip(height: 900, hash: _tipHashA));
       state.applyLifecycle(const FrigateEventDto.confirmed(
           blkheight: 450, blkhash: _tipHashA, foundOutputs: []));
       state.applyLifecycle(const FrigateEventDto.caughtUp());
       // supervisor re-subscribes from the checkpoint (B2.4)
+      state.applyLifecycle(const FrigateEventDto.disconnected(
+          reason: 'frigate event stream ended'));
       state.applyLifecycle(
           const FrigateEventDto.tip(height: 900, hash: _tipHashA));
       expect(state.catchUpBarVisible, isTrue);
       expect(state.catchUpProgress, isNull,
           reason: 'never interpolated across replays');
+    });
+
+    test(
+        't_c38a2872 (dsh review): a post-CaughtUp Tip still clears the '
+        'unreachable banner (B4.4 clear is outside the catch-up guard)', () {
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      state.applyLifecycle(
+          const FrigateEventDto.disconnected(reason: 'connection reset'));
+      expect(state.backendUnreachable, isTrue);
+
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 17970, hash: _tipHashB));
+      expect(state.backendUnreachable, isFalse,
+          reason: 'a live tip on a caught-up subscription is still a '
+              'successful interaction (B4.4)');
+    });
+
+    test(
+        't_c38a2872 (dsh review): reset() after CaughtUp re-arms catch-up '
+        'tracking for the fresh wallet', () {
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      state.applyLifecycle(const FrigateEventDto.caughtUp());
+      state.reset();
+
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 900, hash: _tipHashA));
+      expect(state.catchUpBarVisible, isTrue,
+          reason: 'the wiped state must not swallow the next subscription '
+              'catch-up');
     });
 
     test('snapshot round-trips the bar state across the isolate boundary', () {

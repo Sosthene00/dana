@@ -62,6 +62,19 @@ class FrigateState extends ChangeNotifier {
   /// B5.5: a well-formed block-hash digest is exactly 64 hex digits.
   static final RegExp _blockHashDigest = RegExp(r'^[0-9a-f]{64}$');
 
+  /// t_c38a2872: whether the CURRENT subscription has finished its history
+  /// replay (`CaughtUp`). The scanner emits `CaughtUp` exactly once per
+  /// subscription — a later `Tip` on a caught-up subscription is a LIVE tip
+  /// advance, not a new catch-up. The B4.3 bar tracks catch-up ONLY, so
+  /// post-catch-up Tip/Confirmed events must not re-show it (they used to
+  /// wedge the bar spinning forever after the first graduation). The flag
+  /// re-arms on `Disconnected` (every supervisor re-subscribe, B2.4, is
+  /// preceded by a Dart-visible `Disconnected` — explicit or synthesized at
+  /// stream end) and on `markUnreachable` (a failed start leaves no live
+  /// subscription to be "caught up" on), so the next subscription's replay
+  /// drives the bar again.
+  bool _caughtUp = false;
+
   FrigateState({FrigateCandidatesRepository? candidatesRepository})
       : _candidatesRepository =
             candidatesRepository ?? FrigateCandidatesRepository.instance;
@@ -117,7 +130,8 @@ class FrigateState extends ChangeNotifier {
         catchUpProgress == null &&
         !backendUnreachable &&
         !publicWarningPending &&
-        lastTipRejection == null) {
+        lastTipRejection == null &&
+        !_caughtUp) {
       return;
     }
     pendingBalanceSat = null;
@@ -126,6 +140,7 @@ class FrigateState extends ChangeNotifier {
     backendUnreachable = false;
     publicWarningPending = false;
     lastTipRejection = null;
+    _caughtUp = false;
     notifyListeners();
   }
 
@@ -157,24 +172,44 @@ class FrigateState extends ChangeNotifier {
         // A live event from the backend — the unreachable banner clears on
         // this successful interaction (B4.4).
         _tipHeight = height;
-        _setBar(visible: true, progress: catchUpProgress);
+        // t_c38a2872: the B4.3 bar tracks catch-up ONLY. A Tip on an
+        // already-caught-up subscription is a live tip advance — re-showing
+        // the bar here wedged it spinning forever after the first
+        // graduation (the scanner never emits CaughtUp again within a
+        // subscription). The bar re-arms on Disconnected/markUnreachable.
+        if (!_caughtUp) {
+          _setBar(visible: true, progress: catchUpProgress);
+        }
         if (backendUnreachable) {
           backendUnreachable = false;
           notifyListeners();
         }
       case FrigateEventDto_Confirmed(:final blkheight):
-        final tip = _tipHeight;
-        if (tip != null && tip > 0 && blkheight <= tip) {
-          // Determinate from scanner-reported heights only (B4.3): the
-          // historical leg's confirmed block against the reported tip.
-          _setBar(visible: true, progress: blkheight / tip);
+        // t_c38a2872: a live confirmation (e.g. a graduation receipt) is
+        // not catch-up progress — only a replay's history leg drives the
+        // bar.
+        if (!_caughtUp) {
+          final tip = _tipHeight;
+          if (tip != null && tip > 0 && blkheight <= tip) {
+            // Determinate from scanner-reported heights only (B4.3): the
+            // historical leg's confirmed block against the reported tip.
+            _setBar(visible: true, progress: blkheight / tip);
+          }
         }
       case FrigateEventDto_CaughtUp():
         // Catch-up finished — the bar is hidden, and the value is reset so
         // the next history replay starts fresh (never stale/interpolated).
+        // The scanner emits CaughtUp once per subscription (t_c38a2872):
+        // from here on Tip/Confirmed are live events and must not re-show
+        // the bar until Disconnected re-arms catch-up tracking.
+        _caughtUp = true;
         _tipHeight = null;
         _setBar(visible: false, progress: null);
       case FrigateEventDto_Disconnected():
+        // The subscription ended — the supervisor's re-subscribe (B2.4)
+        // replays history and re-runs the catch-up, so re-arm the bar
+        // tracking for the next subscription (t_c38a2872).
+        _caughtUp = false;
         backendUnreachable = true;
         notifyListeners();
       case FrigateEventDto_Unconfirmed():
@@ -184,8 +219,11 @@ class FrigateState extends ChangeNotifier {
   }
 
   /// B4.4: the backend could not be reached at all (failed connect/start) —
-  /// same banner as a mid-subscription disconnect.
+  /// same banner as a mid-subscription disconnect. Also re-arms catch-up
+  /// tracking (t_c38a2872): with no live subscription, "caught up" is
+  /// meaningless, and the next successful start replays history.
   void markUnreachable() {
+    _caughtUp = false;
     if (!backendUnreachable) {
       backendUnreachable = true;
       notifyListeners();
