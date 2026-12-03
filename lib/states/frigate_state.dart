@@ -102,6 +102,31 @@ class FrigateState extends ChangeNotifier {
     }
   }
 
+  /// Wallet-deletion reset (t_e1a23b52): the wipe tears down the
+  /// subscription stack and empties the candidate registry
+  /// (WalletState.reset), but this in-memory UI state SURVIVES the wipe.
+  /// Without an explicit reset the B4.1 line keeps rendering the OLD
+  /// wallet's pending balance: the new wallet's keys never match the old
+  /// tx, so no candidate event can ever fire to refresh the line, and the
+  /// ghost persists until the next app restart. Everything cleared here is
+  /// subscription-derived — the next subscription start re-derives it (the
+  /// public warning via the controller, B5.3).
+  void reset() {
+    if (pendingBalanceSat == null &&
+        !catchUpBarVisible &&
+        catchUpProgress == null &&
+        !backendUnreachable &&
+        !publicWarningPending) {
+      return;
+    }
+    pendingBalanceSat = null;
+    catchUpBarVisible = false;
+    catchUpProgress = null;
+    backendUnreachable = false;
+    publicWarningPending = false;
+    notifyListeners();
+  }
+
   /// B4.3/B4.4: route a subscription event through the catch-up bar and the
   /// reachability banner. Safe to call for every event; `Unconfirmed` and
   /// `Spent` are deliberately no-ops for the bar (B4.3: mempool events never

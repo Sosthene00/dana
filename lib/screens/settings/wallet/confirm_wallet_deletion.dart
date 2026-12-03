@@ -4,6 +4,7 @@ import 'package:danawallet/screens/onboarding/introduction.dart';
 import 'package:danawallet/states/chain_state.dart';
 import 'package:danawallet/states/contacts_state.dart';
 import 'package:danawallet/states/display_preferences_state.dart';
+import 'package:danawallet/states/frigate_state.dart';
 import 'package:danawallet/states/home_state.dart';
 import 'package:danawallet/services/foreground_sync_service.dart';
 import 'package:danawallet/services/sync_orchestrator.dart';
@@ -34,6 +35,7 @@ class ConfirmWalletDeletionScreen extends StatelessWidget {
     final contacts = Provider.of<ContactsState>(context, listen: false);
     final displayPreferences =
         Provider.of<DisplayPreferencesState>(context, listen: false);
+    final frigateState = Provider.of<FrigateState>(context, listen: false);
 
     await orchestrator.stop();
     // t_113b55d2: the reset must tear down the frigate subscription stack
@@ -51,6 +53,12 @@ class ConfirmWalletDeletionScreen extends StatelessWidget {
     contacts.reset();
     homeState.reset();
     displayPreferences.reset();
+    // t_e1a23b52: the B4.1 pending line is the IN-MEMORY
+    // FrigateState.pendingBalanceSat — the registry wipe in
+    // WalletState.reset does not touch it, and no candidate event can ever
+    // fire post-wipe for the OLD tx (the new wallet's keys never match), so
+    // the ghost balance would render until the next app restart.
+    frigateState.reset();
 
     if (context.mounted) {
       Navigator.pushReplacement(context,
