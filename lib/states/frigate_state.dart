@@ -116,7 +116,8 @@ class FrigateState extends ChangeNotifier {
         !catchUpBarVisible &&
         catchUpProgress == null &&
         !backendUnreachable &&
-        !publicWarningPending) {
+        !publicWarningPending &&
+        lastTipRejection == null) {
       return;
     }
     pendingBalanceSat = null;
@@ -124,6 +125,7 @@ class FrigateState extends ChangeNotifier {
     catchUpProgress = null;
     backendUnreachable = false;
     publicWarningPending = false;
+    lastTipRejection = null;
     notifyListeners();
   }
 

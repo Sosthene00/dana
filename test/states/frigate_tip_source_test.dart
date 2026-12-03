@@ -131,5 +131,29 @@ void main() {
       expect(state.lastTipRejection, isNull,
           reason: 'the next genuine session tip clears the rejection');
     });
+
+    test(
+        't_e1a23b52 (dsh finding): reset() clears the stale B5.5 rejection '
+        '— a wiped wallet leaves no old tip state behind', () {
+      state.applyLifecycle(
+          const FrigateEventDto.tip(height: 999999, hash: 'nothex'));
+      expect(state.lastTipRejection, isNotNull);
+
+      var notifications = 0;
+      state.addListener(() => notifications++);
+      state.reset();
+
+      expect(state.lastTipRejection, isNull,
+          reason: 'the wallet-deletion reset must clear the old wallet\'s '
+              'tip-rejection state, not just the B4.1/B4.3/B4.4/B5.3 legs');
+      expect(notifications, 1,
+          reason: 'clearing a dirty state notifies listeners');
+
+      // no-op guard: a second reset on already-clean state is silent.
+      notifications = 0;
+      state.reset();
+      expect(notifications, 0,
+          reason: 'the no-op guard must not notify on already-clean state');
+    });
   });
 }
