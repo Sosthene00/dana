@@ -16,7 +16,8 @@ import 'structs/silent_payment_code.dart';
 import 'structs/unsigned_transaction.dart';
 import 'wallet/setup.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SecretKeyHex`, `SpendKeyTag`, `SpendKeyVisitor`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `deserialize`, `drop`, `eq`, `eq`, `expecting`, `fmt`, `fmt`, `fmt`, `from`, `from`, `serialize`, `serialize`, `visit_enum`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ApiScanKey>>
 abstract class ApiScanKey implements RustOpaqueInterface {
@@ -85,10 +86,14 @@ abstract class SpWallet implements RustOpaqueInterface {
       {required SilentPaymentUnsignedTransaction unsignedTransaction});
 
   /// Start the held frigate subscription from the wallet's committed
-  /// checkpoint (B1.2). Idempotent: a wake on a wallet whose subscription is
-  /// alive does nothing observable (B1.3). The supervisor holds the
-  /// subscription across `CaughtUp` (B2.6) and re-subscribes with the same
-  /// checkpoint on any disconnect (B2.4).
+  /// checkpoint (B1.2). A wake on a wallet whose subscription is alive is
+  /// only a no-op when the wallet target is unchanged (B1.3 warm wake);
+  /// a wake with a CHANGED target — a wallet reset re-subscribing from
+  /// checkpoint 0 while the old subscription is still held (t_113b55d2),
+  /// a seed restore, a backend URL change — tears the held subscription
+  /// down and re-subscribes from the requested checkpoint. The supervisor
+  /// holds the subscription across `CaughtUp` (B2.6) and re-subscribes
+  /// with the same checkpoint on any disconnect (B2.4).
   Future<void> startFrigateSubscription(
       {required String hostUrl,
       required int startHeight,

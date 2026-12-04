@@ -6,9 +6,9 @@
 import '../../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `alive`, `build_previous_outputs`, `forward_events`, `run_subscription`, `supervise_subscription`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `FRIGATE_RUNTIME`, `FRIGATE_SUBSCRIPTION`, `PumpOutcome`, `SubscriptionArgs`, `SubscriptionState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `deref`, `deref`, `eq`, `fmt`, `initialize`, `initialize`
+// These functions are ignored because they are not marked as `pub`: `alive`, `build_previous_outputs`, `decide_wake`, `forward_events`, `of`, `run_subscription`, `supervise_subscription`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `FRIGATE_RUNTIME`, `FRIGATE_SUBSCRIPTION`, `PumpOutcome`, `SubscriptionArgs`, `SubscriptionState`, `WakeDecision`, `WalletTarget`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `deref`, `deref`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `initialize`, `initialize`
 
 /// Stop the held subscription, if any. Dropping the supervisor aborts the
 /// scanner worker (the spdk handle contract).
