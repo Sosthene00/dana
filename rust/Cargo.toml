@@ -8,8 +8,8 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
-spdk-wallet = { git = "https://github.com/Sosthene00/spdk", rev = "e76945a627d7b9fc2a74e09e87d3b66773911e24" }
-frigate-scanner = { package = "frigate", git = "https://github.com/Sosthene00/spdk", rev = "e76945a627d7b9fc2a74e09e87d3b66773911e24" }
+spdk-wallet = { git = "https://github.com/Sosthene00/spdk", rev = "514722af27cd7d6381e408a31639941d0c207d9d" }
+frigate-scanner = { package = "frigate", git = "https://github.com/Sosthene00/spdk", rev = "514722af27cd7d6381e408a31639941d0c207d9d" }
 lazy_static = "1.4"
 anyhow = "1.0"
 serde = { version = "1.0.188", features = ["derive"] }
@@ -37,12 +37,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # Upstream PR pending; drop this stanza once bitcoindevkit/electrum_streaming_client
 # merges a fix containing it. The pinned branch also carries the ISS-007
 # scripthash named-object typed tolerance (see [dev-dependencies] below).
-[patch."https://github.com/bitcoindevkit/electrum_streaming_client"]
-electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss007-typed-tolerance" }
+# [patch."https://github.com/bitcoindevkit/electrum_streaming_client"]
+# electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss007-typed-tolerance" }
 
 # Regression guard for the esc pin (card t_d38847bf): the wire-shape contract in
 # tests/iss007_typed_tolerance_propagation.rs is enforced against the SAME fork
 # source the scanner runs on — this declaration mirrors spdk's esc source URL so
 # the [patch] stanza above governs it (bump the stanza, the test follows).
-[dev-dependencies]
-electrum_streaming_client = { git = "https://github.com/bitcoindevkit/electrum_streaming_client", rev = "01a6d42aac33f86b2bc647e7fc702067be99c9c7" }
+# [dev-dependencies]
+# electrum_streaming_client = { git = "https://github.com/bitcoindevkit/electrum_streaming_client", rev = "01a6d42aac33f86b2bc647e7fc702067be99c9c7" }
