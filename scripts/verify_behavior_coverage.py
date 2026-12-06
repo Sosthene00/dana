@@ -10,10 +10,17 @@ Verifies, at the current tip (grep-level, no git history assumptions):
      (Dart test/group names wrapped across source lines via adjacent
      string-literal concatenation are joined before matching; a citation of
      the form `group name + inner test name` resolves when both parts exist;
-     a trailing `...` matches as a prefix; trailing `(a)/(b)/(c)` shorthand
-     legs are trimmed before matching);
-   - `path --stage NAME`   → file exists AND stage NAME appears verbatim;
-   - `--stage NAME`        → same, against the file cited earlier in the row.
+     a trailing `...` matches as a floored, word-bounded prefix; trailing
+     `(a)/(b)/(c)` shorthand legs are trimmed before matching);
+   - `path --stage NAME`   → file exists AND stage NAME appears verbatim
+     (word-boundary matched);
+   - `...name` / `(b) name` → continuation leg inheriting the row's
+     last-cited file; a bare `--stage NAME` naming no file is a failure;
+   - other bare backticked prose in a row is NOT a citation and is ignored.
+   Known lenient heuristics (by design, grep-level): a trailing `...` cannot
+   detect renames past the truncation point; the `(a)/(b)/(c)` shorthand
+   verifies the base group/test name, not each leg; a group+leg join
+   verifies both parts exist but not their nesting.
 3. Any dangling citation (missing file, missing stage, missing test name) is
    reported per row and the process exits 1.
 
@@ -39,6 +46,12 @@ PATH = r"[\w][\w./-]*\.(?:py|rs|dart|md)"
 CITE_TEST_RE = re.compile(rf"^({PATH})::(.+)$", re.DOTALL)
 CITE_STAGE_RE = re.compile(rf"^({PATH})\s+--stage\s+(\S+)$")
 CITE_STAGE_BARE_RE = re.compile(r"^--stage\s+(\S+)$")
+# Continuation shorthand: `...R14: <leg>` inherits the row's last-cited file;
+# `(b) <leg>`-style leg markers likewise. Narrow on purpose — other bare
+# backticked prose (e.g. `owned_outputs`, `WalletState._updateWalletState`)
+# is NOT a citation and must stay ignored.
+CONT_ELLIPSIS_RE = re.compile(r"^\.\.\.(.+)$", re.DOTALL)
+CONT_LEG_RE = re.compile(r"^\([a-z]\)\s+(.+)$", re.DOTALL)
 
 # A Dart test/group name may be wrapped across source lines as adjacent
 # single-quoted string literals: 'abc '\n  'def'.  Join those before matching.
@@ -86,37 +99,58 @@ def extract_section(doc_text: str) -> str:
     return rest[: nxt.start()] if nxt else rest
 
 
-def parse_rows(section: str) -> list:
-    rows = []
+def parse_rows(section: str):
+    """Return (rows, skipped): skipped = lines that look like rows but do not
+    parse (e.g. hard-wrapped table rows) — they fail the check, never skip."""
+    rows, skipped = [], []
     for line in section.splitlines():
-        m = ROW_RE.match(line.strip())
+        stripped = line.strip()
+        if not stripped.startswith("| B"):
+            continue
+        m = ROW_RE.match(stripped)
         if not m:
+            skipped.append(stripped)
             continue
         cell = m.group(2).strip()
         status_m = STATUS_RE.match(cell)
         status = status_m.group(1) if status_m else None
         rows.append(Row(rule=m.group(1), status=status, cell=cell))
-    return rows
+    return rows, skipped
 
 
-def extract_citations(row: Row) -> None:
-    """Fill row.citations from the backticked spans of the row cell."""
+def extract_citations(row: Row) -> list:
+    """Fill row.citations from the backticked spans of the row cell.
+    Returns parse errors (citations that cannot be attributed to a file)."""
+    errors = []
     last_file = None
     for span in SPAN_RE.findall(row.cell):
-        m = CITE_TEST_RE.match(span.strip())
+        s = span.strip()
+        m = CITE_TEST_RE.match(s)
         if m:
             row.citations.append(Citation(m.group(1), m.group(2).strip(), "test"))
             last_file = m.group(1)
             continue
-        m = CITE_STAGE_RE.match(span.strip())
+        m = CITE_STAGE_RE.match(s)
         if m:
             row.citations.append(Citation(m.group(1), m.group(2), "stage"))
             last_file = m.group(1)
             continue
-        m = CITE_STAGE_BARE_RE.match(span.strip())
+        m = CITE_STAGE_BARE_RE.match(s)
+        if m:
+            if last_file:
+                row.citations.append(Citation(last_file, m.group(1), "stage"))
+            else:
+                errors.append(f"bare stage citation `{s}` names no file")
+            continue
+        m = CONT_ELLIPSIS_RE.match(s)
         if m and last_file:
-            # shorthand: inherits the file cited earlier in the same row
-            row.citations.append(Citation(last_file, m.group(1), "stage"))
+            row.citations.append(Citation(last_file, m.group(1).strip(), "test"))
+            continue
+        m = CONT_LEG_RE.match(s)
+        if m and last_file:
+            row.citations.append(Citation(last_file, s, "test"))
+            continue
+    return errors
 
 
 def normalize_source(body: str) -> str:
@@ -132,8 +166,13 @@ def _match_name(name: str, body: str, groups: list) -> str | None:
     """Return how `name` matched, or None. `name` is whitespace-normalized."""
     if name in body:
         return "exact"
-    if name.endswith("...") and name[:-3].strip() in body:
-        return "prefix(...)"
+    if name.endswith("..."):
+        core = name[:-3].strip()
+        # lenient truncation match, floored and word-bounded: a 2-3 char
+        # prefix or a mid-word hit must never count as a citation match
+        if len(core) >= 8 and re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(core)}", body):
+            return "prefix(...)"
     trimmed = name
     while True:
         t = _TRAILING_PAREN_RE.sub("", trimmed).strip()
@@ -183,8 +222,16 @@ def check(repo_root: str) -> Report:
     with open(doc_path, encoding="utf-8") as f:
         section = extract_section(f.read())
     resolver = Resolver(repo_root)
-    for row in parse_rows(section):
-        extract_citations(row)
+    rows, skipped = parse_rows(section)
+    if not rows:
+        raise ValueError("§11 table parsed 0 rows — table structure changed?")
+    for s in skipped:
+        report.failures.append(Failure(
+            "<unparsed-row>",
+            f"§11 table line failed to parse (hard-wrapped row?): {s[:90]}"))
+    for row in rows:
+        for err in extract_citations(row):
+            report.failures.append(Failure(row.rule, err))
         report.rows.append(row)
         if row.status == "COVERED" and not row.citations:
             report.failures.append(Failure(

@@ -38,6 +38,8 @@ irrelevant
 | B9.2 | `test/repositories/group_test.dart::B6.1/B4.2 — send-availability from confirmed balance only (a)/(b)/(c)` |
 | B9.1 | `test/repositories/group_test.dart::B6.1/B4.2 — send-availability from confirmed balance only (a) a pending candidate never joins availability...` |
 | B9.0 | COVERED — `rust/tests/rig_b81_acceptance.rs::rig_b81_three_phase_acceptance` |
+| B8.9 | `test/services/example_test.dart::does the thing when configured` + `...leg one exists` |
+| B8.8 | `test/repositories/group_test.dart::B6.1/B4.2 — send-availability from confirmed balance only (a) a pending candidate never joins availability...` + `(b) after graduation the sats become available` |
 """
 
 DEVICE_UI = '''#!/usr/bin/env python3
@@ -214,6 +216,69 @@ class BehaviorCoverageCheckerTest(unittest.TestCase):
     def test_partial_and_uncovered_rows_need_no_citation(self):
         fails = failures_for(self.root)
         self.assertEqual([f for f in fails if f.rule in ("B9.6", "B9.5")], [])
+
+    def test_continuation_ellipsis_leg_is_checked(self):
+        fails = failures_for(self.root)
+        self.assertEqual([f for f in fails if f.rule == "B8.9"], [])
+        path = os.path.join(self.root, "test", "services", "example_test.dart")
+        with open(path) as f:
+            body = f.read()
+        body = body.replace("leg one exists", "leg one renamed")
+        with open(path, "w") as f:
+            f.write(body)
+        fails = failures_for(self.root)
+        self.assertTrue(any(f.rule == "B8.9" for f in fails), fails)
+
+    def test_bare_leg_marker_continuation_is_checked(self):
+        fails = failures_for(self.root)
+        self.assertEqual([f for f in fails if f.rule == "B8.8"], [])
+        path = os.path.join(self.root, "test", "repositories", "group_test.dart")
+        with open(path) as f:
+            body = f.read()
+        body = body.replace("(b) after graduation the sats become available",
+                            "(b) after graduation the sats vanish")
+        with open(path, "w") as f:
+            f.write(body)
+        fails = failures_for(self.root)
+        self.assertTrue(any(f.rule == "B8.8" for f in fails), fails)
+
+    def test_bare_stage_span_without_file_fails(self):
+        doc = DOC.replace(
+            "| B9.5 | UNCOVERED — carried contract |",
+            "| B9.5 | UNCOVERED — controlled by `--stage nonexistent-stage` |",
+        )
+        with open(os.path.join(self.root, "docs", "BEHAVIOR.md"), "w") as f:
+            f.write(doc)
+        fails = failures_for(self.root)
+        self.assertTrue(any(f.rule == "B9.5" and "names no file" in f.reason
+                            for f in fails), fails)
+
+    def test_hard_wrapped_row_is_detected_not_skipped(self):
+        doc = DOC.replace(
+            "| B9.7 | `test/services/example_test.dart::does the thing when configured` |",
+            "| B9.7 | `test/services/example_test.dart::does the thing\nwhen configured` |",
+        )
+        with open(os.path.join(self.root, "docs", "BEHAVIOR.md"), "w") as f:
+            f.write(doc)
+        fails = failures_for(self.root)
+        self.assertTrue(any(f.rule == "<unparsed-row>" for f in fails), fails)
+
+    def test_short_prefix_is_not_a_match(self):
+        doc = DOC.replace(
+            "| B9.5 | UNCOVERED — carried contract |",
+            "| B9.5 | UNCOVERED — `test/services/example_test.dart::does...` |",
+        )
+        with open(os.path.join(self.root, "docs", "BEHAVIOR.md"), "w") as f:
+            f.write(doc)
+        fails = failures_for(self.root)
+        self.assertTrue(any(f.rule == "B9.5" and "missing test/group name" in f.reason
+                            for f in fails), fails)
+
+    def test_exit_2_when_section_missing(self):
+        doc = DOC.split("## 11.")[0]
+        with open(os.path.join(self.root, "docs", "BEHAVIOR.md"), "w") as f:
+            f.write(doc)
+        self.assertEqual(vbc.main(["--repo-root", self.root]), 2)
 
     def test_main_exit_codes(self):
         rc_pass = vbc.main(["--repo-root", self.root])
