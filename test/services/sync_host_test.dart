@@ -1,14 +1,21 @@
-// B1.7 one-host core (t_d6c43d2f): SyncHost lease lifecycle.
+// B1.7 one-host core battery (t_d6c43d2f core + t_e2ff3e99 tests card):
+// SyncHost lease lifecycle, ported from one_host 63623c75 onto the tip
+// seams. The §11 B1.7 row cites four scenario names from this file
+// verbatim:
+//   - startup constructs only the committed scanner
+//   - applyBackend stops the occupant before starting the other and does
+//     not release the lease
+//   - a live service lease keeps the app host from starting a scanner
+//   - a Blindbit write throws when a foreign lease is fresh
 //
-// These pin the seams the CORE card changes; the full one-host battery port
-// (sync_host_test.dart +590 at one_host 63623c75) is the TESTS card. What is
-// pinned here:
+// What is pinned here:
 //   1. start() acquires the writer lease and starts exactly the committed
 //      scanner (one scan slot, B1.7);
 //   2. start() stays read-only (no scanner, lease untouched) when a live
 //      foreign writer holds the lease (B2.3);
-//   3. applyBackend() swaps scanners WITHOUT releasing the lease (soak
-//      criterion 2: a settings save must not release the writer lease);
+//   3. applyBackend() stops the occupant before starting the other and does
+//      not release the lease (soak criterion 2: a settings save must not
+//      release the writer lease); a wake goes to the occupant only;
 //   4. a drain that outlives drainTimeout FAILS the swap (M-a): the slot is
 //      left empty, the lease stays held, no second writer is ever started
 //      over a possibly-still-writing scan;
@@ -17,17 +24,35 @@
 //      scanner and releases the lease so the service's acquisition retry
 //      succeeds (B2.3 handoff);
 //   7. the retry policy: blocked acquisitions retry with backoff per
-//      LeaseAcquirePolicy and onAcquireBlocked sees every attempt.
+//      LeaseAcquirePolicy and onAcquireBlocked sees every attempt; a
+//      blocked service host starts no scanner;
+//   8. the app-isolate gate: a live service lease keeps the app host from
+//      starting a scanner (B1.7 composition);
+//   9. the sync-state write path throws WriterLeaseLostException when a
+//      foreign lease is fresh and refuses to advance lastscan (B2.8).
 //
 // ignore_for_file: unimplemented_noSuchMethod
 import 'dart:async';
 import 'dart:io';
 
+import 'package:danawallet/generated/rust/api/structs/network.dart';
+import 'package:danawallet/generated/rust/api/structs/state_update.dart';
+import 'package:danawallet/generated/rust/api/wallet.dart';
+import 'package:danawallet/generated/rust/frb_generated.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
+import 'package:danawallet/repositories/wallet_repository.dart';
 import 'package:danawallet/repositories/writer_lease_repository.dart';
 import 'package:danawallet/services/sync_host.dart';
+import 'package:danawallet/services/sync_engine.dart';
+import 'package:danawallet/services/sync_service.dart';
 import 'package:danawallet/services/writer_lease.dart';
+import 'package:danawallet/states/chain_state.dart';
+import 'package:danawallet/states/frigate_state.dart';
+import 'package:danawallet/states/sync_progress_state.dart';
+import 'package:danawallet/states/wallet_state.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -37,17 +62,96 @@ import 'writer_lease_test.dart' as lease_helpers
 
 const _serviceId = WriterLease.serviceWriterId;
 const _appId = WriterLease.appWriterId;
+const _keyNetwork = 'network';
+const _keyScanSk = 'scansk';
+const _keySpendKey = 'spendkey';
 
-/// Recording SyncScanner fake: counts lifecycle calls and can park stop()
-/// (the drain) on a completer to simulate an in-flight scan Rust refuses to
-/// interrupt.
+class _FakeScanKey implements ApiScanKey {
+  @override
+  String encode() => 'fake-scan-key';
+
+  @override
+  void dispose() {}
+
+  @override
+  bool get isDisposed => false;
+}
+
+class _FakeSpendKey implements ApiSpendKey {
+  @override
+  String encode() => 'fake-spend-key';
+
+  @override
+  void dispose() {}
+
+  @override
+  bool get isDisposed => false;
+}
+
+class _FakeWallet implements SpWallet {
+  @override
+  void dispose() {}
+
+  @override
+  bool get isDisposed => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _RustApi implements RustLibApi {
+  @override
+  Stream<int> crateApiStreamCreateSyncProgressStream() =>
+      const Stream<int>.empty();
+
+  @override
+  Stream<StateUpdate> crateApiStreamCreateSyncResultStream() =>
+      const Stream<StateUpdate>.empty();
+
+  @override
+  ApiScanKey crateApiWalletApiScanKeyDecode({required String encoded}) =>
+      _FakeScanKey();
+
+  @override
+  ApiSpendKey crateApiWalletApiSpendKeyDecode({required String encoded}) =>
+      _FakeSpendKey();
+
+  @override
+  SpWallet crateApiWalletSpWalletNew({
+    required ApiScanKey scanKey,
+    required ApiSpendKey spendKey,
+    required Network network,
+  }) =>
+      _FakeWallet();
+
+  @override
+  Future<bool> crateApiChainCheckNetwork(
+          {required String blindbitUrl, required Network network}) async =>
+      true;
+
+  @override
+  Future<int> crateApiChainGetChainHeight(
+          {required String blindbitUrl}) async =>
+      50;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Recording SyncScanner fake: counts lifecycle calls, records a shared
+/// ordered timeline ('<kind>.start' / '<kind>.stop-begin' /
+/// '<kind>.stop-end' / '<kind>.wake'), and can park stop() (the drain) on a
+/// completer to simulate an in-flight scan Rust refuses to interrupt.
 class _RecordingScanner implements SyncScanner {
-  _RecordingScanner(this.scannerKind);
+  _RecordingScanner(this.scannerKind, [this.timeline]);
 
   final ChainBackendKind scannerKind;
   int starts = 0;
   int wakes = 0;
   int stops = 0;
+
+  /// Shared ordered lifecycle timeline across scanners (may be null).
+  final List<String>? timeline;
 
   /// When set and not completed, stop() blocks on it (a drain in flight).
   Completer<void>? stopGate;
@@ -58,20 +162,24 @@ class _RecordingScanner implements SyncScanner {
   @override
   Future<void> start() async {
     starts++;
+    timeline?.add('${scannerKind.name}.start');
   }
 
   @override
   Future<void> stop({bool drain = true}) async {
     stops++;
+    timeline?.add('${scannerKind.name}.stop-begin');
     final gate = stopGate;
     if (gate != null && !gate.isCompleted) {
       await gate.future;
     }
+    timeline?.add('${scannerKind.name}.stop-end');
   }
 
   @override
   Future<void> wake() async {
     wakes++;
+    timeline?.add('${scannerKind.name}.wake');
   }
 }
 
@@ -85,8 +193,22 @@ void main() {
   // reaches DatabaseHelper (sqfliteFfiInit alone does NOT set it)
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
+  RustLib.initMock(api: _RustApi());
 
   tearDownAll(lease_helpers.cleanupTempDirs);
+
+  // ONE shared in-memory prefs store for the whole suite (one_host shape):
+  // the repository singletons capture their platform wrapper on FIRST use,
+  // so a store swapped mid-run does NOT retarget them (e.g. WalletState
+  // construction in the app-isolate-host group pins WalletRepository to
+  // whatever store was live then). Every test re-seeds what it needs.
+  final sharedPrefs = InMemorySharedPreferencesAsync.withData(const {});
+
+  setUp(() async {
+    SharedPreferencesAsyncPlatform.instance = sharedPrefs;
+    await SharedPreferencesAsync().clear();
+    await SharedPreferencesAsync().setString(_keyNetwork, 'regtest');
+  });
 
   group('SyncHost (B1.7 one writer, one scanner)', () {
     Database? db;
@@ -99,8 +221,6 @@ void main() {
       db = null;
       tmpDir = null;
       // the committed backend the host reads in _occupy
-      SharedPreferencesAsyncPlatform.instance =
-          InMemorySharedPreferencesAsync.withData(const {});
       await SettingsRepository.instance
           .setChainBackend(ChainBackendKind.blindbit);
     });
@@ -124,6 +244,7 @@ void main() {
       void Function()? onStandDown,
       Duration standDownInterval = const Duration(seconds: 5),
       Duration drainTimeout = const Duration(seconds: 10),
+      List<String>? timeline,
     }) async {
       final built = <_RecordingScanner>[];
       final host = SyncHost(
@@ -133,7 +254,7 @@ void main() {
               nowMillis: () => clockMs,
             ),
         buildScanner: (kind, _) {
-          final scanner = _RecordingScanner(kind);
+          final scanner = _RecordingScanner(kind, timeline);
           built.add(scanner);
           return scanner;
         },
@@ -155,8 +276,7 @@ void main() {
       }
     });
 
-    test('start acquires the lease and starts exactly the committed scanner',
-        () async {
+    test('startup constructs only the committed scanner', () async {
       await setUpDb();
 
       final (host, built) = await makeHost();
@@ -164,7 +284,8 @@ void main() {
       expect(host.isRunning, isTrue);
       expect(host.scanner, isNotNull);
       expect(host.scanner!.kind, ChainBackendKind.blindbit);
-      expect(built, hasLength(1));
+      expect(built, hasLength(1),
+          reason: 'B1.7: exactly one scanner — only the committed one');
       expect(built.last.starts, 1);
 
       final row = await WriterLeaseRepository.instance.read();
@@ -192,27 +313,57 @@ void main() {
     });
 
     test(
-        'applyBackend swaps scanners WITHOUT releasing the lease '
-        '(soak criterion 2)', () async {
+        'applyBackend stops the occupant before starting the other and '
+        'does not release the lease', () async {
       await setUpDb();
 
-      final (host, built) = await makeHost();
+      final timeline = <String>[];
+      final (host, built) = await makeHost(timeline: timeline);
       expect(await host.start(), isTrue);
       final heartbeatAtAcquire =
           (await WriterLeaseRepository.instance.read())!.heartbeatMs;
 
+      // park the occupant's drain: the swap must WAIT for it
+      built.first.stopGate = Completer<void>();
+
       // the user saved a different backend
       await SettingsRepository.instance
           .setChainBackend(ChainBackendKind.frigate);
-      await host.applyBackend();
+      final apply = host.applyBackend();
 
-      expect(built.first.stops, 1, reason: 'the occupant was stopped');
+      final end = DateTime.now().add(const Duration(seconds: 5));
+      while (!timeline.contains('blindbit.stop-begin')) {
+        if (DateTime.now().isAfter(end)) {
+          fail('apply did not begin stopping the occupant');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(timeline.contains('frigate.start'), isFalse,
+          reason: 'the next scanner must not start before stop finishes');
+      expect(await WriterLeaseRepository.instance.read(), isNotNull,
+          reason: 'the lease stays held while the occupant drains');
+
+      built.first.stopGate!.complete();
+      await apply;
+
+      expect(timeline, [
+        'blindbit.start',
+        'blindbit.stop-begin',
+        'blindbit.stop-end',
+        'frigate.start',
+      ]);
+      expect(built, hasLength(2));
       expect(built.last.kind, ChainBackendKind.frigate,
           reason: 'the committed backend now occupies the slot');
       final row = await WriterLeaseRepository.instance.read();
       expect(row!.writerId, _appId,
-          reason: 'the swap must hold the lease across the swap (B1.7)');
+          reason: 'a backend swap keeps the writer lease (soak criterion 2)');
       expect(row.heartbeatMs, greaterThanOrEqualTo(heartbeatAtAcquire));
+
+      await host.wake();
+      expect(timeline.where((entry) => entry.endsWith('.wake')),
+          ['frigate.wake'],
+          reason: 'a wake goes to the occupant only');
     });
 
     test('a drain that outlives drainTimeout FAILS the swap (M-a)', () async {
@@ -289,7 +440,7 @@ void main() {
       await seedForeignLiveLease();
 
       final attempts = <int>[];
-      final (host, _) = await makeHost(
+      final (host, built) = await makeHost(
         acquirePolicy: const LeaseAcquirePolicy(
           maxAttempts: 3,
           initialDelay: Duration(milliseconds: 1),
@@ -306,6 +457,96 @@ void main() {
       expect(attempts, [1, 2, 3],
           reason: 'onAcquireBlocked fires after every blocked attempt — the '
               'service host uses it to mark its liveness');
+      expect(host.isRunning, isFalse);
+      expect(built, isEmpty,
+          reason: 'a blocked service host must not start a scanner');
+    });
+  });
+
+  group('app isolate host', () {
+    test('a live service lease keeps the app host from starting a scanner',
+        () async {
+      final built = <ChainBackendKind>[];
+      final service = SyncService(
+        chainState: ChainState(),
+        frigateState: FrigateState(),
+        syncProgress: SyncProgressState.create(),
+        walletState: WalletState.create(),
+        debugIsAndroid: true,
+        debugServiceClaimProbe: () async => true,
+        debugBuildScanner: (kind, _) {
+          built.add(kind);
+          return _RecordingScanner(kind);
+        },
+      );
+
+      await service.startInProcess();
+
+      expect(built, isEmpty,
+          reason: 'B1.7: the service is the host — the app isolate starts '
+              'no scanner and stays read-only');
+      expect(service.debugIsAndroid, isTrue);
+      expect(service.debugAppHostRunning, isFalse);
+    });
+  });
+
+  group('Blindbit writer lease', () {
+    late Database db;
+    late Directory tmpDir;
+    var now = 1700000000000;
+
+    setUp(() async {
+      await SharedPreferencesAsync().clear();
+      await SharedPreferencesAsync().setString(_keyNetwork, 'regtest');
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.blindbit);
+      FlutterSecureStorage.setMockInitialValues(const {
+        _keyScanSk: 'encoded-scan-key',
+        _keySpendKey: 'encoded-spend-key',
+      });
+
+      tmpDir = await Directory.systemTemp.createTemp('b17-lease-');
+      db = await lease_helpers.openTestDb();
+      WriterLeaseRepository.testDatabaseOverride = () async => db;
+      now = 1700000000000;
+      await WriterLeaseRepository.instance
+          .write(WriterLease.serviceWriterId, now);
+    });
+
+    tearDown(() async {
+      WriterLeaseRepository.testDatabaseOverride = null;
+      await db.close();
+      if (tmpDir != null) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('a Blindbit write throws when a foreign lease is fresh', () async {
+      final engine = SyncEngine(
+        writerLease: WriterLease(
+          writerId: WriterLease.appWriterId,
+          nowMillis: () => now,
+        ),
+        onSyncStarted: (_, __) {},
+        onSyncComplete: (_) {},
+        onStateUpdated: (_) async {},
+      );
+
+      // explicit try/catch rather than expectLater(future, throwsA): the
+      // binding's future matcher reported a normal completion even though
+      // trySync rethrows (verified by probe) — assert the throw directly.
+      Object? caught;
+      try {
+        await engine.trySync();
+      } on WriterLeaseLostException catch (e) {
+        caught = e;
+      }
+      expect(caught, isA<WriterLeaseLostException>(),
+          reason: 'B2.8: the sync-state write path refuses to write over a '
+              'fresh foreign lease');
+      expect(await WalletRepository.instance.readLastSync(), isNull,
+          reason: 'the refused write must not advance lastscan');
+      engine.dispose();
     });
   });
 }
