@@ -32,7 +32,8 @@ import 'package:shared_preferences_platform_interface/in_memory_shared_preferenc
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'writer_lease_test.dart' as lease_helpers show cleanupTempDirs, openTestDb;
+import 'writer_lease_test.dart' as lease_helpers
+    show cleanupTempDirs, openTestDb;
 
 const _serviceId = WriterLease.serviceWriterId;
 const _appId = WriterLease.appWriterId;
@@ -79,6 +80,11 @@ typedef _BuiltScanners = List<_RecordingScanner>;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  // the lease rows land in an ffi sqlite file DB (see writer_lease_test);
+  // the global sqflite factory must point at ffi for any code path that
+  // reaches DatabaseHelper (sqfliteFfiInit alone does NOT set it)
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
 
   tearDownAll(lease_helpers.cleanupTempDirs);
 
@@ -200,8 +206,8 @@ void main() {
           .setChainBackend(ChainBackendKind.frigate);
       await host.applyBackend();
 
-      expect(built.last.stops, 1, reason: 'the occupant was stopped');
-      expect(host.scanner!.kind, ChainBackendKind.frigate,
+      expect(built.first.stops, 1, reason: 'the occupant was stopped');
+      expect(built.last.kind, ChainBackendKind.frigate,
           reason: 'the committed backend now occupies the slot');
       final row = await WriterLeaseRepository.instance.read();
       expect(row!.writerId, _appId,
@@ -212,8 +218,8 @@ void main() {
     test('a drain that outlives drainTimeout FAILS the swap (M-a)', () async {
       await setUpDb();
 
-      final (host, built) = await makeHost(
-          drainTimeout: const Duration(milliseconds: 50));
+      final (host, built) =
+          await makeHost(drainTimeout: const Duration(milliseconds: 50));
       expect(await host.start(), isTrue);
       // park the drain: the scan never honours the interrupt
       built.last.stopGate = Completer<void>();
@@ -260,9 +266,10 @@ void main() {
       );
       expect(await host.start(), isTrue);
 
-      // the immediate stand-down check runs unawaited — poll for it
+      // onStandDown fires AFTER stop() completes (lease released) — poll for
+      // the callback, not for host.stoodDown (set before the stop awaits)
       final end = DateTime.now().add(const Duration(seconds: 5));
-      while (!host.stoodDown && DateTime.now().isBefore(end)) {
+      while (!stoodDown && DateTime.now().isBefore(end)) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
 

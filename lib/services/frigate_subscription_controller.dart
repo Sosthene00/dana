@@ -290,7 +290,11 @@ class FrigateSubscriptionController {
     }
   }
 
-  Future<void> stop() async {
+  /// End the subscription WITHOUT touching the writer lease. The SyncHost
+  /// scanner (B1.7) uses this: a backend swap must stop the occupant while
+  /// the lease stays held (soak criterion 2) — the host releases the lease
+  /// itself, only via [stop] (B2.8).
+  Future<void> stopSubscription() async {
     await _events?.cancel();
     _events = null;
     await _monitor.stop();
@@ -302,9 +306,10 @@ class FrigateSubscriptionController {
     // them anymore (the subscription is gone) and the blindbit path never
     // touches the B4.1 line, so the pending balance ghosts on the main
     // screen until the next app restart (owner repro 2026-12-07). Runs
-    // while this controller still holds the writer lease (B2.8); the
-    // refresh + B2.2 ping below re-read the now-clean registry — the
-    // t_e1a23b52 guard pattern (no pending leg re-seeds the line).
+    // while the writer lease is still held (B2.8) — stopSubscription does
+    // not release it; the host does, only via [stop]. The refresh + B2.2
+    // ping below re-read the now-clean registry — the t_e1a23b52 guard
+    // pattern (no pending leg re-seeds the line).
     try {
       final candidatesRepository = FrigateCandidatesRepository.instance;
       for (final candidate
@@ -316,9 +321,6 @@ class FrigateSubscriptionController {
     }
     await _frigateState.refresh();
     onEventProcessed?.call();
-    // graceful release: the next writer takes over without waiting for
-    // staleness (B2.8)
-    await writerLease?.release();
     // t_f676e7eb: an epoch-owning controller stops ONLY the subscription
     // instance it (re)started — a stale teardown leg can no longer kill a
     // subscription a newer wake created (the reset/restore race). A
@@ -336,5 +338,12 @@ class FrigateSubscriptionController {
     } else {
       await frigate_api.stopFrigateSubscription();
     }
+  }
+
+  Future<void> stop() async {
+    await stopSubscription();
+    // graceful release: the next writer takes over without waiting for
+    // staleness (B2.8)
+    await writerLease?.release();
   }
 }

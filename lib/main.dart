@@ -83,6 +83,7 @@ Future<void> main() async {
 
   final syncOrchestrator = SyncOrchestrator(
     chainState: chainState,
+    frigateState: frigateState,
     syncProgress: syncProgress,
     walletState: walletState,
     permissionState: permissionState,
