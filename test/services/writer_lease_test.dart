@@ -378,5 +378,24 @@ void main() {
         isFalse,
       );
     });
+
+    test('performs exactly ONE lease read (no polling window)', () async {
+      // Adapted from one_host a92fc7f: its _CountingLeaseRepo implemented
+      // WriterLeaseRepository, which the tip cannot allow (the singleton
+      // carries a private _db member, unimplementable cross-library). The
+      // count rides the existing testDatabaseOverride seam instead — one
+      // override call per repo read.
+      var reads = 0;
+      WriterLeaseRepository.testDatabaseOverride = () async {
+        reads++;
+        return db;
+      };
+      expect(
+        await serviceWriterClaimIsFresh(nowMillis: () => clockMs),
+        isFalse, // empty lease store
+      );
+      expect(reads, 1,
+          reason: 'the known-unavailable path checks once, never polls');
+    });
   });
 }
