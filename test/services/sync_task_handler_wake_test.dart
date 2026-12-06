@@ -44,6 +44,7 @@ import 'package:danawallet/repositories/owned_outputs_repository.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/repositories/transactions_repository.dart';
 import 'package:danawallet/repositories/wallet_repository.dart';
+import 'package:danawallet/repositories/writer_lease_repository.dart';
 import 'package:danawallet/services/sync_task_handler.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -281,6 +282,9 @@ void main() {
     await applyMigrations(db);
     OwnedOutputsRepository.testDatabaseOverride = () async => db;
     TransactionsRepository.testDatabaseOverride = () async => db;
+    // the service host acquires the writer lease on start (B1.7) — the
+    // lease table lives in the same test DB
+    WriterLeaseRepository.testDatabaseOverride = () async => db;
 
     // capture what the handler sends to the main isolate
     bridgeMessages.clear();
@@ -301,6 +305,7 @@ void main() {
     bridgePort = null;
     OwnedOutputsRepository.testDatabaseOverride = null;
     TransactionsRepository.testDatabaseOverride = null;
+    WriterLeaseRepository.testDatabaseOverride = null;
     await db.close();
     await tmpDir.delete(recursive: true);
   });
@@ -423,6 +428,24 @@ void main() {
           reason: 'B1.3: a wake on the frigate path does nothing observable');
       expect(await WalletRepository.instance.readLastSync(), 100,
           reason: 'B1.4: the frigate path never writes lastscan');
+      expect(api.unexpectedApiCalls, isEmpty);
+    });
+
+    test('an applyBackend request re-applies the committed backend (B1.7)',
+        () async {
+      final handler = SynchronizationTaskHandler();
+      final scansAtStart = await startServiceAndSettle(handler);
+
+      // THE backend-apply trigger from the main isolate (a saved backend
+      // must reach the lease-holding host — applyBackend supersedes R11's
+      // requestFrigateRestart wire contract, owner ruling 2026-12-06)
+      handler.onReceiveData({bgKeyApplyBackend: true});
+
+      // the host re-reads the committed backend and runs a fresh cycle
+      await waitFor(() => api.wallet.syncCalls == scansAtStart + 1,
+          reason: 'the applyBackend request did not run a fresh cycle');
+      await waitFor(() => messageCount((m) => m[bgKeyComplete] == true) >= 2,
+          reason: 'the applyBackend cycle did not report completion');
       expect(api.unexpectedApiCalls, isEmpty);
     });
   });
