@@ -168,8 +168,10 @@ Future<void> main() async {
         ChangeNotifierProvider.value(value: walletState),
         ChangeNotifierProvider.value(value: syncProgress),
         ChangeNotifierProvider.value(value: frigateState),
-        // plain provider: the B5.3 warning dialog restarts the gated
-        // frigate leg after the user acknowledges
+        // plain provider: the app-isolate fallback frigate writer
+        // (B2.3/B2.8). The post-ack backend apply goes through
+        // [SyncOrchestrator.applyBackend] (M-c) — the lease-holding host,
+        // not this controller, swaps the scanner.
         Provider.value(value: frigateController),
         ChangeNotifierProvider.value(value: chainState),
         ChangeNotifierProvider.value(value: HomeState()),
