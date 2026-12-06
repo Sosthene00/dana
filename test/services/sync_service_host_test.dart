@@ -14,7 +14,9 @@
 //      (M-c: noService, never a discarded bool);
 //   6. a KNOWN-unavailable service (M-b, one_host a92fc7f) skips the 15 s
 //      claim window: one immediate lease check, then the committed scanner
-//      starts; the bounded wait still gates the normal path.
+//      starts; the bounded wait still gates the normal path;
+//   7. applyBackend with a failing in-process host apply surfaces hostError
+//      (M-c, one_host 63623c7) — never a silent delivered.
 //
 // The tests drive SyncService through its debug seams only — no foreground
 // service, no Rust bridge, no network.
@@ -54,9 +56,10 @@ class _MockRustApi implements RustLibApi {
 }
 
 class _RecordingScanner implements SyncScanner {
-  _RecordingScanner(this.scannerKind);
+  _RecordingScanner(this.scannerKind, {this.throwsOnStop = false});
 
   final ChainBackendKind scannerKind;
+  final bool throwsOnStop;
   int starts = 0;
   int stops = 0;
 
@@ -71,6 +74,9 @@ class _RecordingScanner implements SyncScanner {
   @override
   Future<void> stop({bool drain = true}) async {
     stops++;
+    if (throwsOnStop) {
+      throw StateError('occupant drain failure (M-c test)');
+    }
   }
 
   @override
@@ -120,6 +126,7 @@ void main() {
       Future<bool> Function()? claimProbe,
       Future<bool> Function()? standDownProbe,
       required List<_RecordingScanner> built,
+      bool occupantThrowsOnStop = false,
     }) =>
         SyncService(
           chainState: ChainState(),
@@ -130,7 +137,11 @@ void main() {
           debugServiceClaimProbe: claimProbe,
           debugStandDownInterval: const Duration(milliseconds: 10),
           debugBuildScanner: (kind, _) {
-            final scanner = _RecordingScanner(kind);
+            final scanner = _RecordingScanner(kind,
+                // the occupant at apply time is the scanner startInProcess
+                // started (the committed backend at startup)
+                throwsOnStop:
+                    occupantThrowsOnStop && kind == ChainBackendKind.blindbit);
             built.add(scanner);
             return scanner;
           },
@@ -264,6 +275,36 @@ void main() {
           reason: 'M-c: a not-delivered apply names its reason so the UI '
               'can surface the divergence instead of discarding a bool');
       expect(built, isEmpty);
+    });
+
+    test(
+        'applyBackend with a failing in-process host apply surfaces '
+        'hostError (M-c)', () async {
+      await setUpDb();
+      final built = <_RecordingScanner>[];
+      final svc = service(
+        android: true,
+        claimProbe: () async => false,
+        built: built,
+        // the occupant's drain throws: the in-process host apply fails
+        occupantThrowsOnStop: true,
+      );
+      await svc.startInProcess();
+      expect(svc.debugAppHostRunning, isTrue);
+
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.frigate);
+      final result = await svc.applyBackend();
+
+      expect(result, BackendApplyResult.hostError,
+          reason: 'M-c: a failed in-process apply is surfaced as hostError — '
+              'the committed setting and the running scanner diverge until '
+              'a host restart, never a silent delivered');
+      // empty-slot policy (M-a): the failed swap started no second scanner
+      expect(built, hasLength(1),
+          reason: 'a failed apply never starts the other writer');
+      expect(svc.debugAppHostRunning, isTrue,
+          reason: 'the host keeps the lease after a failed swap');
     });
 
     group('known-unavailable service at app-host startup (M-b)', () {
