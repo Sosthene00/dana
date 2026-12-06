@@ -361,8 +361,8 @@ void main() {
       expect(row.heartbeatMs, greaterThanOrEqualTo(heartbeatAtAcquire));
 
       await host.wake();
-      expect(timeline.where((entry) => entry.endsWith('.wake')),
-          ['frigate.wake'],
+      expect(
+          timeline.where((entry) => entry.endsWith('.wake')), ['frigate.wake'],
           reason: 'a wake goes to the occupant only');
     });
 
@@ -516,9 +516,7 @@ void main() {
     tearDown(() async {
       WriterLeaseRepository.testDatabaseOverride = null;
       await db.close();
-      if (tmpDir != null) {
-        await tmpDir.delete(recursive: true);
-      }
+      await tmpDir.delete(recursive: true);
     });
 
     test('a Blindbit write throws when a foreign lease is fresh', () async {

@@ -48,8 +48,7 @@ void main() {
       );
     });
 
-    test('the blindbit offline banner is hidden while frigate is selected',
-        () {
+    test('the blindbit offline banner is hidden while frigate is selected', () {
       expect(
         showBlindbitOfflineBanner(
           backend: ChainBackendKind.frigate,

@@ -115,7 +115,8 @@ void main() {
 
     test(
         'the service host starting under a live app host eventually takes '
-        'over; the app host stands down and never overlaps the service', () async {
+        'over; the app host stands down and never overlaps the service',
+        () async {
       final appLog = <String>[];
       final serviceLog = <String>[];
       final timeline = <String>[];
