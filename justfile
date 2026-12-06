@@ -51,3 +51,5 @@ check-behavior-coverage:
     python3 scripts/verify_behavior_coverage.py
     # [ut-enforcement: control-freshness — delete to roll back]
     python3 scripts/pin_control_assertions.py check
+    # [ut-enforcement: evidence-verifier — delete to roll back]
+    python3 scripts/verify_user_test_evidence.py --self-test
