@@ -49,3 +49,5 @@ inspect-db:
 # Unit tests: python3 scripts/test_verify_behavior_coverage.py
 check-behavior-coverage:
     python3 scripts/verify_behavior_coverage.py
+    # [ut-enforcement: control-freshness — delete to roll back]
+    python3 scripts/pin_control_assertions.py check
