@@ -323,4 +323,60 @@ void main() {
       );
     });
   });
+
+  group('serviceWriterClaimIsFresh (M-b: single immediate check)', () {
+    // Shares the openTestDb/override harness above; the app host calls this
+    // when the foreground service is KNOWN unavailable (service start failed
+    // or notification permission denied) — there is nothing to race, so the
+    // gate checks the lease once instead of awaiting the 15 s claim window.
+    late Database db;
+    int clockMs = 1700000000000;
+
+    setUp(() async {
+      db = await openTestDb();
+      WriterLeaseRepository.testDatabaseOverride = () async => db;
+      clockMs = 1700000000000;
+    });
+
+    tearDown(() async {
+      WriterLeaseRepository.testDatabaseOverride = null;
+      await db.close();
+    });
+
+    test('a fresh service lease is a claim', () async {
+      await WriterLeaseRepository.instance
+          .write(_serviceId, clockMs - 1000); // heartbeat 1 s ago
+      expect(
+        await serviceWriterClaimIsFresh(nowMillis: () => clockMs),
+        isTrue,
+      );
+    });
+
+    test('a stale service lease is not a claim', () async {
+      await WriterLeaseRepository.instance.write(
+        _serviceId,
+        clockMs - WriterLease.staleAfter.inMilliseconds,
+      );
+      expect(
+        await serviceWriterClaimIsFresh(nowMillis: () => clockMs),
+        isFalse,
+        reason: 'stale = service down; the app may take over (B2.8)',
+      );
+    });
+
+    test('an absent lease is not a claim', () async {
+      expect(
+        await serviceWriterClaimIsFresh(nowMillis: () => clockMs),
+        isFalse,
+      );
+    });
+
+    test('a fresh APP lease is not a service claim', () async {
+      await WriterLeaseRepository.instance.write(_appId, clockMs);
+      expect(
+        await serviceWriterClaimIsFresh(nowMillis: () => clockMs),
+        isFalse,
+      );
+    });
+  });
 }
