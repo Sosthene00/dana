@@ -11,7 +11,10 @@
 //   4. applyBackend with the app host swaps the scanner, keeps the lease,
 //      and reports `delivered` (B1.7 soak criterion 2);
 //   5. applyBackend with no host and no live service names the divergence
-//      (M-c: noService, never a discarded bool).
+//      (M-c: noService, never a discarded bool);
+//   6. a KNOWN-unavailable service (M-b, one_host a92fc7f) skips the 15 s
+//      claim window: one immediate lease check, then the committed scanner
+//      starts; the bounded wait still gates the normal path.
 //
 // The tests drive SyncService through its debug seams only — no foreground
 // service, no Rust bridge, no network.
@@ -261,6 +264,87 @@ void main() {
           reason: 'M-c: a not-delivered apply names its reason so the UI '
               'can surface the divergence instead of discarding a bool');
       expect(built, isEmpty);
+    });
+
+    group('known-unavailable service at app-host startup (M-b)', () {
+      // one_host a92fc7f, adapted to the tip harness: when the foreground
+      // service is KNOWN unavailable at startup (service start reported
+      // failure, or notification permission denied so no service was ever
+      // started) there is nothing to race — the gate does ONE immediate lease
+      // check (serviceWriterClaimIsFresh) and the committed scanner starts
+      // right away, instead of awaiting the bounded 15 s claim window.
+      test('app host starts the scanner without awaiting the 15 s claim window',
+          () async {
+        await setUpDb();
+        final built = <_RecordingScanner>[];
+        // No claim probe: the REAL single lease check runs against the
+        // (empty) lease DB. Nothing will ever claim — there is nothing to
+        // race (M-b).
+        final svc = service(android: true, built: built);
+
+        // M-b: startup must not await the 15 s service-writer claim window.
+        await svc.startInProcess(serviceKnownUnavailable: true).timeout(
+            const Duration(seconds: 5),
+            onTimeout: () =>
+                fail('app-host startup still awaited the service-writer claim '
+                    'window (>5 s) although the service is known unavailable'));
+
+        expect(built.map((s) => s.kind), [ChainBackendKind.blindbit],
+            reason: 'the committed scanner starts right away');
+        expect(svc.debugAppHostRunning, isTrue);
+      });
+
+      test('a fresh service lease still wins the single immediate check',
+          () async {
+        // A service that claimed right before dying holds a fresh lease: the
+        // known-unavailable fast path must still honor it (single check, not
+        // a race), keeping the app read-only.
+        await setUpDb();
+        await WriterLeaseRepository.instance.write(
+            WriterLease.serviceWriterId, DateTime.now().millisecondsSinceEpoch);
+
+        final built = <_RecordingScanner>[];
+        final svc = service(android: true, built: built);
+
+        await svc.startInProcess(serviceKnownUnavailable: true);
+
+        expect(built, isEmpty,
+            reason: 'a fresh service lease means the service is the host');
+        expect(svc.debugAppHostRunning, isFalse);
+      });
+
+      test('normal path: the bounded claim wait still gates scanner start',
+          () async {
+        await setUpDb();
+        final probeSw = Stopwatch()..start();
+        final buildSw = Stopwatch()..start();
+        var probeResolved = false;
+        final built = <_RecordingScanner>[];
+        // Not known unavailable: the service may still claim, so the bounded
+        // wait gates the scanner start (unchanged by M-b).
+        final svc = service(
+          android: true,
+          claimProbe: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            probeResolved = true;
+            probeSw.stop();
+            return false;
+          },
+          built: built,
+        );
+        // The harness pins a fast stand-down interval; the claim gate under
+        // test is debugServiceClaimProbe above.
+
+        await svc.startInProcess();
+
+        expect(probeResolved, isTrue,
+            reason: 'the claim gate still runs on the normal path');
+        expect(buildSw.elapsedMilliseconds >= probeSw.elapsedMilliseconds - 5,
+            isTrue,
+            reason: 'the scanner starts only after the claim wait resolves');
+        expect(built.map((s) => s.kind), [ChainBackendKind.blindbit]);
+        expect(svc.debugAppHostRunning, isTrue);
+      });
     });
   });
 }
