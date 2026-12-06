@@ -239,6 +239,7 @@ Future<void> prepareHarness() async {
   chainState = ChainState();
   orchestrator = SyncOrchestrator(
     chainState: chainState,
+    frigateState: FrigateState(),
     permissionState: _NotificationGrantedPermissionState(),
     syncProgress: SyncProgressState.create(),
     walletState: walletState,

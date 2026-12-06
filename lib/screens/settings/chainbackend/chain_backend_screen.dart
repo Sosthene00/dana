@@ -50,11 +50,15 @@ class _ChainBackendScreenState extends State<ChainBackendScreen> {
   Future<void> Function(String url) get _probe =>
       widget.probe ?? probeFrigateUrl;
 
-  /// R11: the in-session service restart seam (tests inject a recording
-  /// fake; production asks the live foreground service).
+  /// R11/B1.7: the in-session backend-apply seam (tests inject a recording
+  /// fake; production asks the live foreground service to apply the
+  /// committed backend — applyBackend supersedes R11's requestFrigateRestart,
+  /// owner ruling 2026-12-06). Returns true when the request was delivered
+  /// to the lease-holding host.
   Future<bool> Function() get _requestServiceRestart =>
       widget.requestServiceRestart ??
-      ForegroundSyncService.requestFrigateRestart;
+      () async =>
+          (await ForegroundSyncService.requestApplyBackend()).isDelivered;
 
   ChainBackendKind _selected = ChainBackendKind.blindbit;
   String? _inlineError;

@@ -4,6 +4,7 @@ import 'package:danawallet/extensions/network.dart';
 import 'package:danawallet/generated/rust/api/chain.dart';
 import 'package:danawallet/generated/rust/api/structs/network.dart';
 import 'package:danawallet/repositories/mempool_api_repository.dart';
+import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/services/chain_poller.dart';
 import 'package:flutter/material.dart';
 import 'package:logger/logger.dart';
@@ -25,6 +26,20 @@ class ChainState extends ChangeNotifier {
   /// ([applyServiceTip]). The blindbit poll ([updateChainTip]) never
   /// regresses the displayed tip below this floor.
   int? _serviceTipFloor;
+
+  /// Which scanner the UI should treat as the chain-tip source (B5.5).
+  /// The sync host updates this when the committed backend changes.
+  /// Independent of the B4.5 floor above: the floor guards tip regression,
+  /// this names the tip SOURCE (Blindbit poll vs Frigate subscription).
+  ChainBackendKind _scanBackend = ChainBackendKind.blindbit;
+
+  ChainBackendKind get scanBackend => _scanBackend;
+
+  void setScanBackend(ChainBackendKind kind) {
+    if (_scanBackend == kind) return;
+    _scanBackend = kind;
+    notifyListeners();
+  }
 
   bool get initiated =>
       _network != null &&
@@ -148,6 +163,7 @@ class ChainState extends ChangeNotifier {
     _serviceTipFloor = null;
     _blindbitUrl = null;
     _network = null;
+    _scanBackend = ChainBackendKind.blindbit;
   }
 
   int get tip {

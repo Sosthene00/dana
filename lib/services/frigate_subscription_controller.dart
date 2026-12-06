@@ -259,13 +259,21 @@ class FrigateSubscriptionController {
     }
   }
 
-  Future<void> stop() async {
+  /// End the subscription WITHOUT touching the writer lease. The SyncHost
+  /// scanner (B1.7) uses this: a backend swap must stop the occupant while
+  /// the lease stays held (soak criterion 2) — the host releases the lease
+  /// itself, only via [stop] (B2.8).
+  Future<void> stopSubscription() async {
     await _events?.cancel();
     _events = null;
     await _monitor.stop();
+    await frigate_api.stopFrigateSubscription();
+  }
+
+  Future<void> stop() async {
+    await stopSubscription();
     // graceful release: the next writer takes over without waiting for
     // staleness (B2.8)
     await writerLease?.release();
-    await frigate_api.stopFrigateSubscription();
   }
 }

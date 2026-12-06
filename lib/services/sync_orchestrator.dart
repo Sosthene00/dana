@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:danawallet/services/backend_apply_result.dart';
 import 'package:danawallet/services/sync_service.dart';
 import 'package:danawallet/states/chain_state.dart';
+import 'package:danawallet/states/frigate_state.dart';
 import 'package:danawallet/states/permission_state.dart';
 import 'package:danawallet/states/sync_progress_state.dart';
 import 'package:danawallet/states/wallet_state.dart';
@@ -26,11 +28,13 @@ class SyncOrchestrator {
 
   SyncOrchestrator({
     required ChainState chainState,
+    required FrigateState frigateState,
     required PermissionState permissionState,
     required SyncProgressState syncProgress,
     required WalletState walletState,
   })  : _service = SyncService(
           chainState: chainState,
+          frigateState: frigateState,
           syncProgress: syncProgress,
           walletState: walletState,
         ),
@@ -52,15 +56,29 @@ class SyncOrchestrator {
         Logger().i("Successfully started foreground sync service");
       } else {
         Logger().w("Starting in-process service as a fallback");
-        _service.startInProcess();
+        // The service start itself failed: the service is known
+        // unavailable, so the app host skips the 15 s claim window (M-b).
+        await _service.startInProcess(serviceKnownUnavailable: true);
       }
     } else {
-      // for non-android platforms, we always start the sync service in-process
-      _service.startInProcess();
+      // for non-android platforms, we always start the sync service
+      // in-process. On Android, a denied notification permission means the
+      // service was never started — known unavailable, no claim window to
+      // race (M-b).
+      final serviceKnownUnavailable =
+          (debugIsAndroidOverride || Platform.isAndroid) &&
+              !_permissionState.notificationGranted;
+      await _service.startInProcess(
+          serviceKnownUnavailable: serviceKnownUnavailable);
       Logger().i("Successfully started in-process sync service");
     }
     _running = true;
   }
+
+  /// Settings saved a backend. The host that holds the writer lease swaps
+  /// scanners; this isolate does not start a second one. Typed result
+  /// (M-c): not-delivered outcomes name their reason for the caller.
+  Future<BackendApplyResult> applyBackend() => _service.applyBackend();
 
   Future<void> stop() async {
     if (!_running) return;

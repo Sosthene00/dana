@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:danawallet/constants.dart';
 import 'package:danawallet/generated/rust/api/wallet/frigate.dart'
     as frigate_api;
+import 'package:danawallet/services/backend_apply_result.dart';
 import 'package:danawallet/services/sync_task_handler.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -121,20 +122,22 @@ class ForegroundSyncService {
     Logger().i('Android foreground service stopped');
   }
 
-  /// R11: ask the live foreground service to re-evaluate the frigate
-  /// settings in-session and restart the subscription from the freshly
-  /// committed settings. The subscription lives in the service isolate
-  /// (B2.1) and the app isolate stays read-only while the service holds the
-  /// writer lease (B2.3) — an app-isolate start() would be refused and the
-  /// saved URL would not apply until the next service start. Returns true
-  /// when the request was delivered to a running service — the caller must
-  /// then NOT also stop()/start() in-process (two writers is a spec
-  /// violation, B2.3).
-  static Future<bool> requestFrigateRestart() async {
-    if (!Platform.isAndroid) return false;
-    if (!await FlutterForegroundTask.isRunningService) return false;
-    FlutterForegroundTask.sendDataToTask({bgKeyRestartFrigate: true});
-    return true;
+  /// Ask the live foreground service to apply the committed backend.
+  /// The service host stops its current scanner and starts the one the
+  /// settings now name. Returns [BackendApplyResult.delivered] when the
+  /// request was handed to a running service — the caller must not also
+  /// start a scanner in this isolate. A not-delivered result names the
+  /// reason (M-c: the caller surfaces the divergence, never silently
+  /// drops it). Supersedes R11's requestFrigateRestart (owner ruling
+  /// 2026-12-06): the swap covers both save directions, and a blindbit
+  /// save now reaches the service too.
+  static Future<BackendApplyResult> requestApplyBackend() async {
+    if (!Platform.isAndroid) return BackendApplyResult.noService;
+    if (!await FlutterForegroundTask.isRunningService) {
+      return BackendApplyResult.noService;
+    }
+    FlutterForegroundTask.sendDataToTask({bgKeyApplyBackend: true});
+    return BackendApplyResult.delivered;
   }
 }
 

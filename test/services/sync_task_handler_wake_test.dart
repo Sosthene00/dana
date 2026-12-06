@@ -46,6 +46,7 @@ import 'package:danawallet/repositories/transactions_repository.dart';
 import 'package:danawallet/repositories/wallet_repository.dart';
 import 'package:danawallet/repositories/writer_lease_repository.dart';
 import 'package:danawallet/services/sync_task_handler.dart';
+import 'package:danawallet/services/writer_lease.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -395,10 +396,16 @@ void main() {
           .setChainBackend(ChainBackendKind.frigate);
       final handler = SynchronizationTaskHandler();
       await handler.onStart(DateTime.now(), TaskStarter.developer);
-      // the frigate-gated cycle still enters (reads the wallet) before the
-      // gate returns — wait for that, then wake.
-      await waitFor(() => api.scanKeyDecodes >= 1,
-          reason: 'the service-start cycle did not run');
+      // the service host acquires the writer lease and builds the frigate
+      // scanner; no URL is configured, so the controller start no-ops. The
+      // one-host host builds NO blindbit engine on this path (B1.7) — the
+      // observable settle point is the lease acquisition itself.
+      final settleEnd = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(settleEnd)) {
+        final row = await WriterLeaseRepository.instance.read();
+        if (row?.writerId == WriterLease.serviceWriterId) break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
       final messagesAtWake = List<Object>.of(bridgeMessages);
 
       handler.onReceiveData({bgKeySync: true});
@@ -419,6 +426,11 @@ void main() {
 
     test('an applyBackend request re-applies the committed backend (B1.7)',
         () async {
+      // the suite shares ONE in-memory prefs store: the frigate test above
+      // left the committed backend as frigate — pin blindbit back so this
+      // cycle runs the blindbit scanner it asserts on
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.blindbit);
       final handler = SynchronizationTaskHandler();
       final scansAtStart = await startServiceAndSettle(handler);
 

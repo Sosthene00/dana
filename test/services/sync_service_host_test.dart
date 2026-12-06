@@ -15,9 +15,9 @@
 //
 // The tests drive SyncService through its debug seams only — no foreground
 // service, no Rust bridge, no network.
-import 'dart:async';
 import 'dart:io';
 
+import 'package:danawallet/generated/rust/frb_generated.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/repositories/writer_lease_repository.dart';
 import 'package:danawallet/services/backend_apply_result.dart';
@@ -33,10 +33,22 @@ import 'package:shared_preferences_platform_interface/in_memory_shared_preferenc
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'writer_lease_test.dart' as lease_helpers show cleanupTempDirs, openTestDb;
+import 'writer_lease_test.dart' as lease_helpers
+    show cleanupTempDirs, openTestDb;
 
-const _serviceId = WriterLease.serviceWriterId;
 const _appId = WriterLease.appWriterId;
+
+/// Minimal RustLib mock: SyncProgressState.create() subscribes the Rust
+/// progress stream at construction. The tests drive SyncService through its
+/// debug seams, so no Rust call beyond that subscription is expected.
+class _MockRustApi implements RustLibApi {
+  @override
+  Stream<int> crateApiStreamCreateSyncProgressStream() =>
+      const Stream<int>.empty();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
 
 class _RecordingScanner implements SyncScanner {
   _RecordingScanner(this.scannerKind);
@@ -64,16 +76,20 @@ class _RecordingScanner implements SyncScanner {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  // WalletState/repository singletons may open the ffi sqlite DB; the
+  // progress state needs the Rust progress stream mock. The global sqflite
+  // factory must point at ffi (sqfliteFfiInit alone does NOT set it).
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+  RustLib.initMock(api: _MockRustApi());
 
   tearDownAll(lease_helpers.cleanupTempDirs);
 
   group('SyncService app-isolate host (B1.7)', () {
     Database? db;
     Directory? tmpDir;
-    int clockMs = 1700000000000;
 
     setUp(() async {
-      clockMs = 1700000000000;
       db = null;
       tmpDir = null;
       SharedPreferencesAsyncPlatform.instance =
@@ -109,6 +125,7 @@ void main() {
           frigateState: FrigateState(),
           debugIsAndroid: android,
           debugServiceClaimProbe: claimProbe,
+          debugStandDownInterval: const Duration(milliseconds: 10),
           debugBuildScanner: (kind, _) {
             final scanner = _RecordingScanner(kind);
             built.add(scanner);
@@ -164,22 +181,33 @@ void main() {
         () async {
       await setUpDb();
       final built = <_RecordingScanner>[];
+      // one_host's stand-down shape: the service has NOT claimed at app
+      // start (the claim probe times out) so the app isolate becomes the
+      // fallback writer; the stand-down probe is false at the host's
+      // immediate first check, then the service comes alive and the watch
+      // fires.
+      var serviceClaimed = false;
       final svc = service(
         android: true,
         claimProbe: () async => false,
-        standDownProbe: () async => true,
+        standDownProbe: () async => serviceClaimed,
         built: built,
       );
 
       await svc.startInProcess();
       expect(svc.debugAppHostRunning, isTrue);
+      expect(built, hasLength(1));
 
-      // the stand-down watch polls — wait for the release to land
+      // the service isolate comes alive and waits for the lease
+      serviceClaimed = true;
+
+      // the lease release is the LAST step of the stand-down (B2.8) — poll
+      // for it; everything else (scanner stopped, host down) precedes it
       final end = DateTime.now().add(const Duration(seconds: 5));
       var released = false;
       while (DateTime.now().isBefore(end)) {
         released = await WriterLeaseRepository.instance.read() == null;
-        if (released && !svc.debugAppHostRunning) break;
+        if (released) break;
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
 

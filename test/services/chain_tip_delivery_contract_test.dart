@@ -43,6 +43,7 @@ import 'package:danawallet/repositories/writer_lease_repository.dart';
 import 'package:danawallet/services/sync_service.dart';
 import 'package:danawallet/services/sync_task_handler.dart';
 import 'package:danawallet/states/chain_state.dart';
+import 'package:danawallet/states/frigate_state.dart';
 import 'package:danawallet/states/sync_progress_state.dart';
 import 'package:danawallet/states/wallet_state.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -359,6 +360,7 @@ void main() {
 
       syncService = SyncService(
         chainState: chainState,
+        frigateState: FrigateState(),
         syncProgress: SyncProgressState.create(),
         walletState: WalletState.create(),
       );

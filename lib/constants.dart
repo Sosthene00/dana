@@ -126,10 +126,13 @@ final class ChainTipWire {
 // Message keys sent to the background sync service from the main isolate.
 const String bgKeySync = 'sync';
 
-/// R11: main isolate -> foreground service: re-evaluate the frigate settings
-/// in-session and restart the subscription from the freshly committed
-/// settings (the service isolate owns the subscription leg, B2.1).
-const String bgKeyRestartFrigate = 'restartFrigate';
+/// B1.7: main isolate -> foreground service: apply the committed chain
+/// backend — the service host stops its current scanner and starts the one
+/// the freshly committed settings name, WITHOUT releasing the writer lease.
+/// Supersedes R11's bgKeyRestartFrigate (owner ruling 2026-12-06): the swap
+/// covers both save directions and coexistence of the two commands would be
+/// an unsafe double-trigger race on the single subscription controller.
+const String bgKeyApplyBackend = 'applyBackend';
 
 // Enforce english convention for amounts inputs
 const String decimalSeparator = '.';
