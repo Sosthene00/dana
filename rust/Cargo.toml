@@ -8,8 +8,8 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
-spdk-wallet = { git = "https://github.com/Sosthene00/spdk", rev = "89c651d39c4a2cf946703ccd3197a51db107fa1b" }
-frigate-scanner = { package = "frigate", git = "https://github.com/Sosthene00/spdk", rev = "89c651d39c4a2cf946703ccd3197a51db107fa1b" }
+spdk-wallet = { git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
+frigate-scanner = { package = "frigate", git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
 lazy_static = "1.4"
 anyhow = "1.0"
 serde = { version = "1.0.188", features = ["derive"] }
