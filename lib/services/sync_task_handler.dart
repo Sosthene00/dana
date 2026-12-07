@@ -156,6 +156,18 @@ class SynchronizationTaskHandler extends TaskHandler {
       final frigateUrl = await SettingsRepository.instance.getFrigateUrl();
       if (frigateUrl == null || frigateUrl.isEmpty) return;
 
+      // t_86680077: a backend switch to Blindbit asks this service to
+      // re-evaluate (the R11 teardown path in ChainBackendScreen). The
+      // controller's start() returns false PERMANENTLY when the committed
+      // backend is not frigate — retrying it 12x5s would spin for a
+      // minute on every switch. Re-evaluate once and stand down.
+      if (await SettingsRepository.instance.getChainBackend() !=
+          ChainBackendKind.frigate) {
+        Logger().i('[BG] frigate writer: chain backend is Blindbit — '
+            'subscription not started');
+        return;
+      }
+
       // The service holds the subscription — its lifecycle UI state (the
       // catch-up bar and the unreachable banner, B4.3/B4.4) ships to the
       // main isolate with every event ping.

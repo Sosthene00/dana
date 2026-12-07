@@ -172,6 +172,20 @@ class _ChainBackendScreenState extends State<ChainBackendScreen> {
     try {
       final controller =
           Provider.of<FrigateSubscriptionController>(context, listen: false);
+      // t_86680077: with the service owning the leg (B2.1), a direct
+      // controller.stop() here stops only the RUST half — the service
+      // isolate's writer (and its confirmation monitor's electrum leg)
+      // survives and keeps writing sync state on a blindbit backend (a
+      // B2.3 violation; the owner repro's graduation raced the switch
+      // exactly that way, logcat 2026-12-07 13:56). Mirror _restartFrigate's
+      // R11 rule: ask the service to re-evaluate — it stops its writer
+      // gracefully (B2.8) and the fresh start() no-ops because the
+      // committed backend is Blindbit. Returns true when the request was
+      // delivered — the app isolate must then NOT also stop() in-process
+      // (two writers is a spec violation, B2.3).
+      if (!controller.isRunning && await _requestServiceRestart()) {
+        return;
+      }
       try {
         await controller.stop().timeout(widget.restartStopTimeout);
       } on TimeoutException {

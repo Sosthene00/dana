@@ -5,6 +5,7 @@ import 'package:danawallet/generated/rust/api/structs/frigate_event.dart';
 import 'package:danawallet/generated/rust/api/wallet/frigate.dart'
     as frigate_api;
 import 'package:danawallet/repositories/owned_outputs_repository.dart';
+import 'package:danawallet/repositories/frigate_candidates_repository.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/repositories/wallet_repository.dart';
 import 'package:danawallet/services/frigate_confirmation_monitor.dart';
@@ -90,6 +91,16 @@ class FrigateSubscriptionController {
         _monitor = confirmationMonitor ??
             FrigateConfirmationMonitor(
               onGraduated: onGraduated,
+              // t_86680077: a graduation/drop changed the candidate registry
+              // (markConfirmed/markDropped commit BEFORE this callback) —
+              // the same B2.2 refresh path a scanner event gets must fire,
+              // even when no scanner event follows (the owner repro's
+              // graduation landed after the subscription stopped): without
+              // it the B4.1 line ghosts until the next app restart.
+              onChanged: () {
+                unawaited(frigateState.refresh());
+                onEventProcessed?.call();
+              },
               writerLease: writerLease,
             ),
         warningGate = warningGate ?? FrigateWarningGate() {
@@ -111,6 +122,11 @@ class FrigateSubscriptionController {
   }
 
   bool get isRunning => _events != null;
+
+  /// Test seam: the owned confirmation monitor — its onChanged/onGraduated
+  /// wiring IS the registry-change refresh contract (t_86680077).
+  @visibleForTesting
+  FrigateConfirmationMonitor get confirmationMonitor => _monitor;
 
   /// Start the subscription and become the sync-state writer. Returns true
   /// when the subscription is running (we hold the writer lease), false when
@@ -263,6 +279,28 @@ class FrigateSubscriptionController {
     await _events?.cancel();
     _events = null;
     await _monitor.stop();
+    // t_86680077 (backend switch): leaving the frigate path drops the
+    // path's unconfirmed claims (B3.5 eviction semantics — a re-subscribe
+    // re-delivers the mempool snapshot and re-pends them via the B3.4
+    // upsert). Without this the registry rows AND the in-memory
+    // pendingBalanceSat survive the switch: no frigate event can clear
+    // them anymore (the subscription is gone) and the blindbit path never
+    // touches the B4.1 line, so the pending balance ghosts on the main
+    // screen until the next app restart (owner repro 2026-12-07). Runs
+    // while this controller still holds the writer lease (B2.8); the
+    // refresh + B2.2 ping below re-read the now-clean registry — the
+    // t_e1a23b52 guard pattern (no pending leg re-seeds the line).
+    try {
+      final candidatesRepository = FrigateCandidatesRepository.instance;
+      for (final candidate
+          in await candidatesRepository.getPendingCandidates()) {
+        await candidatesRepository.markDropped(candidate.txid, candidate.vout);
+      }
+    } catch (e) {
+      Logger().e('frigate stop: dropping pending candidates failed: $e');
+    }
+    await _frigateState.refresh();
+    onEventProcessed?.call();
     // graceful release: the next writer takes over without waiting for
     // staleness (B2.8)
     await writerLease?.release();
