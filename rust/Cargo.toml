@@ -46,3 +46,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # the [patch] stanza above governs it (bump the stanza, the test follows).
 # [dev-dependencies]
 # electrum_streaming_client = { git = "https://github.com/bitcoindevkit/electrum_streaming_client", rev = "01a6d42aac33f86b2bc647e7fc702067be99c9c7" }
+
+# t_8e77fb0a regression: the esc/dana teardown boundary — the frigate client
+# the wallet drops on every backend switch / re-subscribe must close the TCP
+# session (tests/frigate_client_socket_teardown.rs).
+[dev-dependencies]
+backend-frigate = { git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
+tokio = { version = "1", features = ["io-util", "net", "time"] }

@@ -118,7 +118,17 @@ class ElectrumClient {
     final client =
         ElectrumClient._(host, port, timeout, keepaliveInterval, socket);
     // Wire contract: server.version is the first message on a fresh socket.
-    await client._call('server.version', ['danawallet-frigate', '1.4']);
+    // t_8e77fb0a: a failed handshake must tear the socket back down — the
+    // caller learns only about the exception, and nothing else holds the
+    // client, so a bare failure here leaked the established TCP session
+    // (the confirmation monitor's reconnect loop then leaks one per
+    // attempt against a server that rejects the handshake).
+    try {
+      await client._call('server.version', ['danawallet-frigate', '1.4']);
+    } catch (_) {
+      await client.close();
+      rethrow;
+    }
     // F-R12b: only after a successful handshake — a failed connect() must
     // not leak a timer.
     client._startKeepalive();
