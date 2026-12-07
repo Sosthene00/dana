@@ -137,6 +137,15 @@ class _RecordingRustApi implements RustLibApi {
 
   int tip = 500;
 
+  // t_f676e7eb: the zombie-guard probe surface. frigateSubscriptionRunning
+  // simulates the Rust-side liveness; zombieSignals counts the engine's
+  // lease-holder signal; the epoch fns record the teardown-leg contract.
+  bool frigateSubscriptionRunning = true;
+  int zombieSignals = 0;
+  int epochCalls = 0;
+  int stopIfEpochCalls = 0;
+  int heldEpoch = 7;
+
   void reset() {
     wallet.syncCalls = 0;
     wallet.fromHeight = null;
@@ -150,6 +159,10 @@ class _RecordingRustApi implements RustLibApi {
     spendKeyDecodes = 0;
     checkNetworkCalls = 0;
     getChainHeightCalls = 0;
+    frigateSubscriptionRunning = true;
+    zombieSignals = 0;
+    epochCalls = 0;
+    stopIfEpochCalls = 0;
     unexpectedApiCalls.clear();
   }
 
@@ -183,6 +196,23 @@ class _RecordingRustApi implements RustLibApi {
 
   @override
   Future<void> crateApiWalletFrigateStopFrigateSubscription() async {}
+
+  @override
+  Future<bool> crateApiWalletFrigateIsFrigateSubscriptionRunning() async =>
+      frigateSubscriptionRunning;
+
+  @override
+  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async {
+    epochCalls++;
+    return heldEpoch;
+  }
+
+  @override
+  Future<bool> crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(
+      {required int epoch}) async {
+    stopIfEpochCalls++;
+    return epoch == heldEpoch;
+  }
 
   @override
   Future<bool> crateApiChainCheckNetwork(
@@ -238,6 +268,7 @@ void main() {
       onSyncStarted: (start, end) => syncStarted++,
       onSyncComplete: (success) => syncComplete++,
       onStateUpdated: (_) async {},
+      onFrigateSubscriptionDead: () async => api.zombieSignals++,
     );
   }
 
@@ -300,6 +331,64 @@ void main() {
       expect(syncStarted, 0);
       expect(syncComplete, 0,
           reason: 'the gate returns before any sync lifecycle runs');
+    });
+
+    test(
+        't_f676e7eb zombie guard: frigate committed + NO live subscription '
+        'signals the lease holder — still no blindbit work', () async {
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.frigate);
+      api.frigateSubscriptionRunning = false;
+
+      final engine = buildEngine();
+      await engine.trySync();
+      await engine.waitForIdle();
+
+      expect(api.zombieSignals, 1,
+          reason: 'a dead subscription behind a committed frigate backend '
+              'must signal the lease holder (re-subscribe or release) — '
+              'guarding the blindbit fallback off a dead subscription is '
+              'the zombie state the owner hit (reset-on-frigate killed the '
+              'newborn subscription 14 ms after start; the cadence kept '
+              '"committing" every 10 s with nothing behind it and the held '
+              'writer lease blocked every fallback)');
+      // the B1.2 skip still stands: the zombie leg is the frigate path's
+      // own recovery, never a silent blindbit batch scan
+      expect(api.checkNetworkCalls, 0,
+          reason: 'no blindbit reachability probe may run');
+      expect(api.getChainHeightCalls, 0,
+          reason: 'no blindbit tip fetch may run');
+      expect(api.wallet.syncCalls, 0,
+          reason: 'no blindbit batch scan may run (B1.2)');
+      expect(api.unexpectedApiCalls, isEmpty);
+    });
+
+    test(
+        't_f676e7eb teardown legs: the controller captures the epoch of the '
+        'subscription it started and stops THROUGH the epoch guard', () async {
+      await seedPrefs({_keyNetwork: 'regtest', _keyLastSync: 100});
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.frigate);
+      await SettingsRepository.instance.setFrigateUrl('127.0.0.1:50002');
+      api.reset();
+
+      final controller = FrigateSubscriptionController(
+        frigateState: FrigateState(),
+        confirmationMonitor: _NoopConfirmationMonitor(),
+      );
+      expect(await controller.start(), isTrue);
+      expect(api.epochCalls, 1,
+          reason: 'the controller must capture the epoch of the subscription '
+              'instance it (re)started — that epoch is the token its '
+              'teardown leg presents, so a stale leg (a dying service '
+              'isolate is late onDestroy) can no longer kill a subscription '
+              'a newer wake created');
+
+      await controller.stop();
+      expect(api.stopIfEpochCalls, 1,
+          reason: 'an epoch-owning controller stops through the guarded '
+              'teardown, never the unconditional stop');
+      expect(api.heldEpoch, 7);
     });
 
     test('blindbit committed (positive control): the heartbeat scans',

@@ -184,6 +184,20 @@ class _RecordingRustApi implements RustLibApi {
     return tip;
   }
 
+  // t_f676e7eb: healthy-subscription fixtures — the zombie-guard probe in
+  // SyncEngine's B1.2 branch must see a LIVE subscription here.
+  @override
+  Future<bool> crateApiWalletFrigateIsFrigateSubscriptionRunning() async =>
+      true;
+
+  @override
+  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async => 7;
+
+  @override
+  Future<bool> crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(
+          {required int epoch}) async =>
+      epoch == 7;
+
   @override
   dynamic noSuchMethod(Invocation invocation) {
     unexpectedApiCalls.add(invocation.memberName.toString());

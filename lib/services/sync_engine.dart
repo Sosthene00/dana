@@ -9,6 +9,8 @@ import 'package:danawallet/generated/rust/api/stream.dart';
 import 'package:danawallet/generated/rust/api/structs/network.dart';
 import 'package:danawallet/generated/rust/api/structs/outpoint.dart';
 import 'package:danawallet/generated/rust/api/structs/state_update.dart';
+import 'package:danawallet/generated/rust/api/wallet/frigate.dart'
+    as frigate_api;
 import 'package:danawallet/repositories/mempool_api_repository.dart';
 import 'package:danawallet/repositories/owned_outputs_repository.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
@@ -36,6 +38,13 @@ class SyncEngine {
   /// with ad-hoc semantics across the isolate boundary.
   final Future<void> Function(RefreshKind kind) onStateUpdated;
 
+  /// t_f676e7eb zombie guard: fired when the committed backend is frigate
+  /// but the held subscription is NOT alive. The lease holder (the fg
+  /// service) must re-subscribe or release — a commit cadence that guards
+  /// the blindbit fallback off a dead subscription is the zombie state the
+  /// owner hit on the reset-on-frigate path.
+  final Future<void> Function()? onFrigateSubscriptionDead;
+
   final String _logTag;
 
   bool _isSyncing = false;
@@ -52,6 +61,7 @@ class SyncEngine {
     required this.onSyncStarted,
     required this.onSyncComplete,
     required this.onStateUpdated,
+    this.onFrigateSubscriptionDead,
     String logTag = 'sync',
   }) : _logTag = logTag {
     _syncResultSubscription = createSyncResultStream().listen(_onSyncResult);
@@ -132,6 +142,21 @@ class SyncEngine {
       // owns the writer lease, B2.3) delivers all state itself.
       if (await SettingsRepository.instance.getChainBackend() ==
           ChainBackendKind.frigate) {
+        // t_f676e7eb zombie guard: the B1.2 skip must key on a LIVE
+        // subscription, not backend-kind alone. A cadence that "commits"
+        // every 10 s behind a DEAD subscription (the owner's reset /
+        // seed-restore zombie: the newborn subscription was killed 14 ms
+        // after start, the commit loop kept running, and the B1.2 guard
+        // suppressed the very fallback that would have recovered) is a
+        // zombie. Signal the lease holder — IT must re-subscribe or
+        // release (a held writer lease otherwise blocks every fallback,
+        // B2.2/B2.3): the fg-service wiring restarts its frigate writer.
+        if (!await frigate_api.isFrigateSubscriptionRunning()) {
+          Logger().w('[$_logTag] frigate backend committed but NO live '
+              'subscription — zombie guard, signaling the writer lease '
+              'holder (t_f676e7eb)');
+          await onFrigateSubscriptionDead?.call();
+        }
         Logger().i('[$_logTag] frigate backend committed, blindbit scan '
             'skipped (B1.2: subscription-driven, no batch scan)');
         return;

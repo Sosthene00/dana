@@ -18,3 +18,19 @@ Future<void> stopFrigateSubscription() =>
 /// Whether a subscription is currently held (alive).
 Future<bool> isFrigateSubscriptionRunning() =>
     RustLib.instance.api.crateApiWalletFrigateIsFrigateSubscriptionRunning();
+
+/// The epoch a caller captured when it (re)started the held subscription
+/// (t_f676e7eb). Dart teardown legs pass it to
+/// [`stop_frigate_subscription_if_epoch`]; only a leg whose epoch still
+/// matches the held instance may tear it down.
+Future<int> frigateSubscriptionEpoch() =>
+    RustLib.instance.api.crateApiWalletFrigateFrigateSubscriptionEpoch();
+
+/// Stop the held subscription ONLY if it is still the instance `epoch` was
+/// captured for (t_f676e7eb). Returns whether it stopped. A stale teardown
+/// leg — the dying service isolate's late `onDestroy` stop landing after
+/// the reset/restore path's wake already superseded and re-subscribed — is
+/// a logged no-op, never a kill of the newborn subscription.
+Future<bool> stopFrigateSubscriptionIfEpoch({required int epoch}) =>
+    RustLib.instance.api
+        .crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(epoch: epoch);

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -161,6 +161,9 @@ struct SubscriptionState {
     target: WalletTarget,
     stop: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+    /// This instance's epoch (t_f676e7eb) — the token a teardown leg must
+    /// present to stop it; a stale leg's epoch no longer matches.
+    epoch: u32,
 }
 
 impl SubscriptionState {
@@ -168,6 +171,16 @@ impl SubscriptionState {
         !self.stop.load(Ordering::Relaxed) && !self.task.is_finished()
     }
 }
+
+/// Monotonic instance id of the held subscription (t_f676e7eb). Bumped
+/// every time a NEW subscription instance is created (a Start or Supersede
+/// wake); a warm wake (Keep) leaves the held instance's epoch standing.
+/// Teardown legs carry the epoch they own: a stop for a STALE epoch — e.g.
+/// a dying service isolate's late `onDestroy` stop landing after the
+/// reset/restore path already re-subscribed — is a logged no-op, closing
+/// the stop-vs-start race that killed the newborn checkpoint-0
+/// subscription 14 ms after start (zombie commit cadence, wallet empty).
+static FRIGATE_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 lazy_static! {
     /// Dedicated runtime so the supervisor's lifetime is independent of the
@@ -239,6 +252,11 @@ impl SpWallet {
                 WakeDecision::Start => None,
             }
         };
+        // t_f676e7eb: a Start/Supersede wake mints a NEW subscription
+        // instance — bump the epoch so stale teardown legs (a dying
+        // isolate's late stop for the OLD epoch) cannot kill the newborn.
+        // A Keep wake returned above: the held instance's epoch stands.
+        let epoch = FRIGATE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(old_task) = old_task {
             // The old supervisor's scanner worker and its client connection
             // should be gone BEFORE the new subscription starts: a worker
@@ -266,7 +284,8 @@ impl SpWallet {
         // Last-writer-wins on the slot: between the teardown above and this
         // re-lock a concurrent wake could interleave; single-writer on the
         // Dart side makes that theoretical today (t_845f1919).
-        *FRIGATE_SUBSCRIPTION.lock().unwrap() = Some(SubscriptionState { target, stop, task });
+        *FRIGATE_SUBSCRIPTION.lock().unwrap() =
+            Some(SubscriptionState { target, stop, task, epoch });
         Ok(())
     }
 }
@@ -286,6 +305,39 @@ pub fn stop_frigate_subscription() {
 pub fn is_frigate_subscription_running() -> bool {
     let state = FRIGATE_SUBSCRIPTION.lock().unwrap();
     state.as_ref().is_some_and(|s| s.alive())
+}
+
+/// The epoch a caller captured when it (re)started the held subscription
+/// (t_f676e7eb). Dart teardown legs pass it to
+/// [`stop_frigate_subscription_if_epoch`]; only a leg whose epoch still
+/// matches the held instance may tear it down.
+pub fn frigate_subscription_epoch() -> u32 {
+    FRIGATE_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Stop the held subscription ONLY if it is still the instance `epoch` was
+/// captured for (t_f676e7eb). Returns whether it stopped. A stale teardown
+/// leg — the dying service isolate's late `onDestroy` stop landing after
+/// the reset/restore path's wake already superseded and re-subscribed — is
+/// a logged no-op, never a kill of the newborn subscription.
+pub fn stop_frigate_subscription_if_epoch(epoch: u32) -> bool {
+    let mut state = FRIGATE_SUBSCRIPTION.lock().unwrap();
+    match state.as_ref().map(|s| s.epoch) {
+        Some(held) if held == epoch => {
+            let current =
+                state.take().expect("epoch match guarantees a held subscription");
+            current.stop.store(true, Ordering::Relaxed);
+            current.task.abort();
+            info!("frigate subscription stopped (epoch {epoch} matched — owned teardown)");
+            true
+        }
+        held => {
+            info!(
+                "frigate stop request for epoch {epoch} ignored — held epoch is {held:?} (stale teardown leg, t_f676e7eb)"
+            );
+            false
+        }
+    }
 }
 
 /// Keep a subscription alive until stopped: connect, subscribe from the
@@ -731,6 +783,14 @@ mod tests {
             );
         }
 
+        // Leg 3 (t_f676e7eb): the dying isolate's stale teardown leg must
+        // not kill the newborn from-0 subscription — a stop for the
+        // PRE-supersede epoch is a logged no-op and the scan still runs.
+        assert!(
+            !stop_frigate_subscription_if_epoch(frigate_subscription_epoch() - 1),
+            "stale teardown leg must be a no-op (t_f676e7eb)"
+        );
+
         next_caught_up(
             &mut tap_rx,
             std::time::Duration::from_secs(60),
@@ -740,5 +800,96 @@ mod tests {
 
         set_test_event_tap(None);
         info!("RIG t_845f1919: supersede + scan-from-0 caught up in-process — no wedge");
+    }
+
+    // ---- t_f676e7eb: stale teardown leg vs the newborn subscription ----
+
+    /// Wallet with a throwaway identity for supervisor-slot tests.
+    fn race_wallet(run: u8) -> SpWallet {
+        use crate::api::structs::network::Network as ApiNetwork;
+        use crate::api::wallet::{ApiScanKey, ApiSpendKey};
+        use spdk_wallet::client::SpendKey;
+
+        SpWallet::new(
+            ApiScanKey(SecretKey::from_slice(&[0xC0u8.wrapping_add(run); 32]).unwrap()),
+            ApiSpendKey(SpendKey::Secret(
+                SecretKey::from_slice(&[0xD0u8.wrapping_add(run); 32]).unwrap(),
+            )),
+            ApiNetwork::Regtest,
+        )
+        .expect("wallet")
+    }
+
+    /// t_f676e7eb regression (unit): the reset/restore race. The dying
+    /// service isolate's late teardown stop lands AFTER the reset path's
+    /// wake already superseded and re-subscribed — on the owner device that
+    /// killed the newborn subscription 14 ms after start (zombie commit
+    /// cadence, no history replay, wallet empty). An epoch-carrying stop
+    /// for a STALE epoch must be a no-op; only the stop carrying the
+    /// CURRENT epoch may tear the held subscription down.
+    ///
+    /// Single test fn: both phases share the process-wide supervisor slot.
+    /// The URL refuses connections instantly, so each supervisor parks in
+    /// its reconnect backoff — alive, held, no rig needed.
+    #[tokio::test]
+    async fn stale_epoch_stop_cannot_kill_superseding_subscription() {
+        let url = "127.0.0.1:1".to_owned();
+        let wallet = race_wallet(1);
+
+        // Phase 1 — the race: subscription A (pre-reset), then the reset
+        // wake superseding it with subscription B from checkpoint 0.
+        wallet
+            .start_frigate_subscription(url.clone(), 9404, vec![], None)
+            .await
+            .expect("subscription A");
+        let epoch_a = frigate_subscription_epoch();
+
+        wallet
+            .start_frigate_subscription(url.clone(), 0, vec![], None)
+            .await
+            .expect("subscription B");
+        let epoch_b = frigate_subscription_epoch();
+        assert_ne!(
+            epoch_a, epoch_b,
+            "a superseding wake must create a NEW subscription instance (new epoch)"
+        );
+
+        // The stale teardown leg: the dying isolate's stop for epoch A.
+        assert!(
+            !stop_frigate_subscription_if_epoch(epoch_a),
+            "a stale-epoch stop must be a no-op, not a kill"
+        );
+        assert!(
+            is_frigate_subscription_running(),
+            "the newborn subscription must survive the stale teardown leg"
+        );
+
+        // The legitimate teardown: the current epoch stops the held instance.
+        assert!(stop_frigate_subscription_if_epoch(epoch_b));
+        assert!(!is_frigate_subscription_running());
+
+        // Phase 2 — nothing held: any epoch stop is a no-op.
+        assert!(!stop_frigate_subscription_if_epoch(epoch_b));
+
+        // Phase 3 — warm wake: re-subscribe, then repeat the identical
+        // request. The second is a Keep (B1.3): no new instance, the epoch
+        // stands, and the owned stop still tears the held instance down.
+        wallet
+            .start_frigate_subscription(url.clone(), 0, vec![], None)
+            .await
+            .expect("subscription C");
+        let epoch_c = frigate_subscription_epoch();
+
+        wallet
+            .start_frigate_subscription(url.clone(), 0, vec![], None)
+            .await
+            .expect("warm wake");
+        assert_eq!(
+            frigate_subscription_epoch(),
+            epoch_c,
+            "a warm wake must not mint a new subscription instance (B1.3 no-op)"
+        );
+        assert!(stop_frigate_subscription_if_epoch(epoch_c));
+        assert!(!is_frigate_subscription_running());
     }
 }

@@ -30,6 +30,7 @@ class SynchronizationTaskHandler extends TaskHandler {
   Future<void>? _initFuture;
   SyncEngine? _engine;
   FrigateSubscriptionController? _frigateWriter;
+  bool _frigateRestartInFlight = false;
   int? _startHeight;
   int? _endHeight;
 
@@ -53,6 +54,23 @@ class SynchronizationTaskHandler extends TaskHandler {
     }
     _engine = SyncEngine(
       logTag: 'BG',
+      // t_f676e7eb zombie guard: this service IS the writer lease holder —
+      // when the committed backend is frigate but the held subscription is
+      // dead, the holder must re-subscribe or release (B2.2/B2.3). A full
+      // writer restart is the single ordered teardown->re-subscribe
+      // transition (R11 path); the in-flight flag keeps a slow restart
+      // from stacking.
+      onFrigateSubscriptionDead: () async {
+        if (_frigateRestartInFlight) return;
+        _frigateRestartInFlight = true;
+        try {
+          Logger().w('[BG] zombie guard: frigate committed but no live '
+              'subscription — restarting the frigate writer (t_f676e7eb)');
+          await _restartFrigateWriter();
+        } finally {
+          _frigateRestartInFlight = false;
+        }
+      },
       onSyncStarted: (start, end) {
         _startHeight = start;
         _endHeight = end;

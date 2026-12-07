@@ -69,6 +69,16 @@ class FrigateSubscriptionController {
   StreamSubscription<FrigateEventDto>? _events;
   bool _starting = false;
 
+  /// The epoch of the subscription instance this controller (re)started
+  /// (t_f676e7eb), captured after each successful start. The controller's
+  /// teardown leg presents this token to the Rust guard: a stop for a
+  /// STALE epoch — a dying service isolate's late onDestroy stop landing
+  /// after a newer wake already re-subscribed — is a no-op, so the
+  /// reset/restore race can no longer kill the newborn subscription.
+  /// Null when this controller never started one (legacy unconditional
+  /// stop preserved for that case).
+  int? _ownedEpoch;
+
   FrigateSubscriptionController({
     required FrigateState frigateState,
     FrigateEventHandler? handler,
@@ -200,6 +210,11 @@ class FrigateSubscriptionController {
         startHeight: startHeight,
         ownedOutputs: ownedOutputs,
       );
+      // t_f676e7eb: capture the epoch AFTER the Rust wake guard ran — a
+      // superseding wake minted a NEW instance (new epoch), a warm wake
+      // kept the held instance's; either way this is the instance this
+      // controller's teardown leg may stop.
+      _ownedEpoch = await frigate_api.frigateSubscriptionEpoch();
       await _frigateState.refresh();
       // t_113b55d2 log-hygiene: this line must not claim success — the Rust
       // wake guard (B1.3) may legitimately keep or supersede the held
@@ -304,6 +319,22 @@ class FrigateSubscriptionController {
     // graceful release: the next writer takes over without waiting for
     // staleness (B2.8)
     await writerLease?.release();
-    await frigate_api.stopFrigateSubscription();
+    // t_f676e7eb: an epoch-owning controller stops ONLY the subscription
+    // instance it (re)started — a stale teardown leg can no longer kill a
+    // subscription a newer wake created (the reset/restore race). A
+    // controller that never captured an epoch keeps the legacy
+    // unconditional stop.
+    final ownedEpoch = _ownedEpoch;
+    if (ownedEpoch != null) {
+      final stopped =
+          await frigate_api.stopFrigateSubscriptionIfEpoch(epoch: ownedEpoch);
+      if (!stopped) {
+        Logger().i('frigate stop: held subscription is not the instance '
+            'this controller started (epoch $ownedEpoch) — stale teardown '
+            'leg ignored (t_f676e7eb)');
+      }
+    } else {
+      await frigate_api.stopFrigateSubscription();
+    }
   }
 }
