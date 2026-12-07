@@ -243,7 +243,7 @@ impl SpWallet {
                     info!(
                         "frigate wake with a changed wallet target (held from checkpoint {held_height}, requested {start_height}): tearing down the held subscription and re-subscribing (wallet reset / seed-restore path, t_113b55d2)"
                     );
-                    state.take().map(|mut current| {
+                    state.take().map(|current| {
                         current.stop.store(true, Ordering::Relaxed);
                         current.task.abort();
                         current.task
