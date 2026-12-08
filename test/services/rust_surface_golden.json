@@ -69,9 +69,11 @@
     "get_english_wordlist",
     "init_app",
     "is_frigate_subscription_running",
+    "frigate_subscription_epoch",
     "parse_payment_uri",
     "select_utxos_to_drain",
     "select_utxos_to_spend",
-    "stop_frigate_subscription"
+    "stop_frigate_subscription",
+    "stop_frigate_subscription_if_epoch"
   ]
 }

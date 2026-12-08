@@ -57,7 +57,9 @@ wallet/coin_selection.rs::select_utxos_to_drain
 wallet/coin_selection.rs::select_utxos_to_spend
 wallet/frigate.rs::SpWallet::start_frigate_subscription
 wallet/frigate.rs::is_frigate_subscription_running
+wallet/frigate.rs::frigate_subscription_epoch
 wallet/frigate.rs::stop_frigate_subscription
+wallet/frigate.rs::stop_frigate_subscription_if_epoch
 wallet/info.rs::SpWallet::get_change_address
 wallet/info.rs::SpWallet::get_network
 wallet/info.rs::SpWallet::get_receiving_address
