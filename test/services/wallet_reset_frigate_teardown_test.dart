@@ -62,6 +62,11 @@ class _CountingServiceAdapter implements ForegroundServiceAdapter {
     stopServiceCalls++;
     serviceLive = false;
   }
+
+  @override
+  Future<void> sendDataToTask(Map<String, Object?> data) async {
+    // The teardown tests never drive the apply wire; record nothing.
+  }
 }
 
 void main() {
@@ -85,7 +90,8 @@ void main() {
     ForegroundSyncService.resetServiceAdapter();
   });
 
-  test('a live foreground service is stopped and the Rust subscription '
+  test(
+      'a live foreground service is stopped and the Rust subscription '
       'torn down', () async {
     adapter.serviceLive = true;
 
@@ -98,7 +104,8 @@ void main() {
         reason: 'the Rust-held subscription must be stopped (t_113b55d2)');
   });
 
-  test('no live service: the platform stop is skipped but the Rust '
+  test(
+      'no live service: the platform stop is skipped but the Rust '
       'subscription is still stopped', () async {
     adapter.serviceLive = false;
 

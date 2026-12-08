@@ -16,8 +16,10 @@
 // The survives-main-app-death leg is device-level (B8.3 acceptance run).
 // ignore_for_file: unimplemented_noSuchMethod
 
+import 'package:danawallet/constants.dart';
 import 'package:danawallet/generated/rust/api/structs/network.dart';
 import 'package:danawallet/generated/rust/frb_generated.dart';
+import 'package:danawallet/services/backend_apply_result.dart';
 import 'package:danawallet/services/foreground_sync_service.dart';
 import 'package:danawallet/services/sync_orchestrator.dart';
 import 'package:danawallet/services/sync_service.dart';
@@ -53,6 +55,14 @@ class _CountingServiceAdapter implements ForegroundServiceAdapter {
   /// Whether the (fake) platform currently has the service running.
   bool serviceLive = false;
 
+  /// The swap outcome the (fake) service reports back over
+  /// bgKeyApplyBackendResult after receiving an apply request; null
+  /// simulates a service that never replies (the wire drop case).
+  bool? applyOutcome = true;
+
+  /// Wire commands the wallet sent to the task handler.
+  final List<Map<String, Object?>> sentToTask = [];
+
   /// ForegroundSyncService.start() probes isRunning() exactly once per
   /// start request, so a live probe IS the re-attach path.
   @override
@@ -71,6 +81,18 @@ class _CountingServiceAdapter implements ForegroundServiceAdapter {
   @override
   Future<void> stopService() async {
     serviceLive = false;
+  }
+
+  @override
+  Future<void> sendDataToTask(Map<String, Object?> data) async {
+    sentToTask.add(data);
+    // Stand in for the live service: perform (or fail) the swap and
+    // report the outcome exactly as the real task handler does.
+    final outcome = applyOutcome;
+    if (outcome != null) {
+      ForegroundSyncService.handleApplyOutcomeData(
+          {bgKeyApplyBackendResult: outcome});
+    }
   }
 }
 
@@ -106,6 +128,8 @@ void main() {
   tearDown(() {
     ForegroundSyncService.resetServiceAdapter();
     SyncOrchestrator.debugIsAndroidOverride = false;
+    ForegroundSyncService.debugIsAndroidOverride = false;
+    ForegroundSyncService.applyOutcomeWait = const Duration(seconds: 15);
   });
 
   /// Drives the wallet-start path exactly as main.dart does after login:
@@ -199,6 +223,65 @@ void main() {
       expect(adapter.started, 1,
           reason: 'no second startService request on the live service');
       expect(adapter.attached, 1);
+    });
+  });
+
+  // t_6eac146a (t_197eac90 criterion 2, F-R12b silent-success): the apply
+  // request must resolve to the swap OUTCOME, not to "the service received
+  // the request". RED against the base: requestApplyBackend returned
+  // `delivered` immediately after the send (the swap ran unobserved in the
+  // service), and none of these seams exist (compile absence).
+  group('t_6eac146a: the apply request resolves to the swap outcome', () {
+    test('a failed service swap returns BackendApplyResult.failed', () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = false;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final result = await ForegroundSyncService.requestApplyBackend();
+
+      expect(result, BackendApplyResult.failed,
+          reason: 'the swap failed in the service — the UI must surface '
+              'the divergence, never pretend success');
+      expect(adapter.sentToTask, hasLength(1));
+      expect(adapter.sentToTask.single[bgKeyApplyBackend], isTrue,
+          reason: 'exactly one apply command went over the wire');
+    });
+
+    test('a completed service swap returns BackendApplyResult.delivered',
+        () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = true;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final result = await ForegroundSyncService.requestApplyBackend();
+
+      expect(result, BackendApplyResult.delivered,
+          reason: 'delivered means the swap COMPLETED, not merely received');
+    });
+
+    test('a service that never replies is bounded, not a silent hang',
+        () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = null; // no outcome ever reported
+      ForegroundSyncService.debugIsAndroidOverride = true;
+      ForegroundSyncService.applyOutcomeWait =
+          const Duration(milliseconds: 100);
+
+      final result = await ForegroundSyncService.requestApplyBackend();
+
+      expect(result, BackendApplyResult.failed,
+          reason: 'an unreported swap is unconfirmed — surfaced, not silent');
+    });
+
+    test('no live service stays not-delivered (noService)', () async {
+      adapter.serviceLive = false;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final result = await ForegroundSyncService.requestApplyBackend();
+
+      expect(result, BackendApplyResult.noService);
+      expect(adapter.sentToTask, isEmpty,
+          reason: 'nothing is sent to a service that is not running');
     });
   });
 }

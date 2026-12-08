@@ -5,8 +5,9 @@
 /// so callers can surface the divergence to the user instead of pretending
 /// the committed setting is already live.
 enum BackendApplyResult {
-  /// The host that holds the writer lease received (or performed) the
-  /// scanner swap.
+  /// The host that holds the writer lease PERFORMED the scanner swap.
+  /// On the service path this is confirmed by the service's swap-outcome
+  /// message (t_6eac146a) — not merely that the request was received.
   delivered,
 
   /// Not delivered: no foreground service is running to receive the
@@ -16,7 +17,15 @@ enum BackendApplyResult {
 
   /// Not delivered: the in-process host apply threw. The committed
   /// setting and the running scanner diverge until a host restart.
-  hostError;
+  hostError,
+
+  /// t_6eac146a (t_197eac90 criterion 2, F-R12b silent-success): the
+  /// service received the request, but the swap itself FAILED in the
+  /// background (e.g. the M-a scanner-drain timeout that leaves the slot
+  /// EMPTY). The committed setting and the running scanner diverge until
+  /// the next apply or service start — the UI must surface it, never pop
+  /// as if the save were live.
+  failed;
 
   bool get isDelivered => this == delivered;
 }
