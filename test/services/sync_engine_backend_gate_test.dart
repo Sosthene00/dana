@@ -532,6 +532,11 @@ void main() {
       expect(api.wallet.syncCalls, 0,
           reason: 'no blindbit batch scan (B1.2) — the fix is a '
               'teardown->re-subscribe of the frigate scanner itself');
+
+      // fixture fidelity (dsh review t_197eac90): the wake re-subscribed,
+      // so the fake Rust side is live again — tearDown's epoch-owned stop
+      // must meet the same state the real Rust side reports here.
+      api.frigateSubscriptionLive = true;
     });
 
     test('a wake over a LIVE subscription stays a warm-wake no-op (B1.3)',
