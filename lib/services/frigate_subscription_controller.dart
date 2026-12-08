@@ -396,11 +396,18 @@ class FrigateSubscriptionController {
   /// first — not a silent widening of this seam.
   Future<void> dropPendingClaims() async {
     try {
-      final candidatesRepository = FrigateCandidatesRepository.instance;
-      for (final candidate
-          in await candidatesRepository.getPendingCandidates()) {
-        await candidatesRepository.markDropped(candidate.txid, candidate.vout);
-      }
+      // t_f8f9860c: the drop loop is the one teardown leg that touches the
+      // registry — bound it like the sibling stop legs (t_197eac90): a
+      // wedged sqlite write must never stall stopSubscription (and with it
+      // the SyncHost swap drain / SyncHost.stop) past stopLegTimeout. The
+      // detached leg may still complete its write in the background; the
+      // refresh + B2.2 ping below re-read whatever state actually landed.
+      await _dropPendingRows().timeout(stopLegTimeout);
+    } on TimeoutException {
+      Logger().w('frigate stop: dropping pending candidates did not finish '
+          'within ${stopLegTimeout.inSeconds}s — detaching anyway '
+          '(t_f8f9860c); a wedged registry write must never stall a '
+          'backend swap past the drain bound');
     } catch (e) {
       Logger().e('frigate stop: dropping pending candidates failed: $e');
     }
@@ -410,6 +417,15 @@ class FrigateSubscriptionController {
       Logger().e('frigate stop: FrigateState refresh failed: $e');
     }
     onEventProcessed?.call();
+  }
+
+  /// The registry-write core of [dropPendingClaims], extracted so the
+  /// caller can bound it with [stopLegTimeout] (t_f8f9860c).
+  Future<void> _dropPendingRows() async {
+    final candidatesRepository = FrigateCandidatesRepository.instance;
+    for (final candidate in await candidatesRepository.getPendingCandidates()) {
+      await candidatesRepository.markDropped(candidate.txid, candidate.vout);
+    }
   }
 
   Future<void> stop() async {
