@@ -387,10 +387,13 @@ class FrigateSubscriptionController {
   /// sync-state write sites, there is NO writerLease.ensureOwnership()
   /// guard here — and there must not be one. The only sanctioned caller
   /// context is a noService apply outcome, where the lease is UNHELD by
-  /// definition (no host, no service); an ensureOwnership check would
-  /// throw and the eviction would never run in exactly the case that
-  /// needs it. If a future caller wants this under a live writer, that is
-  /// an owner ruling first — not a silent widening of this seam.
+  /// definition (no host, no service): with a released lease renew()
+  /// silently re-writes an app-writer row (claims the writer identity,
+  /// no throw), and with any foreign row — fresh or stale, renew() has no
+  /// staleness check — it throws WriterLeaseLostException. Either way the
+  /// eviction never runs in exactly the case that needs it. If a future
+  /// caller wants this under a live writer, that is an owner ruling
+  /// first — not a silent widening of this seam.
   Future<void> dropPendingClaims() async {
     try {
       final candidatesRepository = FrigateCandidatesRepository.instance;
