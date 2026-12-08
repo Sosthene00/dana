@@ -8,7 +8,8 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
-spdk-wallet = { git = "https://github.com/cygnet3/spdk", rev = "c58d73390d5ac4134f4e3a413a92cb7ce8d05027" }
+spdk-wallet = { git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
+frigate-scanner = { package = "frigate", git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
 lazy_static = "1.4"
 anyhow = "1.0"
 serde = { version = "1.0.188", features = ["derive"] }
@@ -29,3 +30,26 @@ base64 = "0.22.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+# ISS-001 fix: override esc (pinned transitively by spdk) with our fork that accepts
+# Frigate 1.4.1's header-notification params object ({"header":{...}}) in addition to
+# the standard seq shape. Without this, every block notification kills the connection.
+# Upstream PR pending; drop this stanza once bitcoindevkit/electrum_streaming_client
+# merges a fix containing it. The pinned branch also carries the ISS-007
+# scripthash named-object typed tolerance (see [dev-dependencies] below).
+# [patch."https://github.com/bitcoindevkit/electrum_streaming_client"]
+# electrum_streaming_client = { git = "https://github.com/still-gleam/electrum_streaming_client", branch = "iss007-typed-tolerance" }
+
+# Regression guard for the esc pin (card t_d38847bf): the wire-shape contract in
+# tests/iss007_typed_tolerance_propagation.rs is enforced against the SAME fork
+# source the scanner runs on — this declaration mirrors spdk's esc source URL so
+# the [patch] stanza above governs it (bump the stanza, the test follows).
+# [dev-dependencies]
+# electrum_streaming_client = { git = "https://github.com/bitcoindevkit/electrum_streaming_client", rev = "01a6d42aac33f86b2bc647e7fc702067be99c9c7" }
+
+# t_8e77fb0a regression: the esc/dana teardown boundary — the frigate client
+# the wallet drops on every backend switch / re-subscribe must close the TCP
+# session (tests/frigate_client_socket_teardown.rs).
+[dev-dependencies]
+backend-frigate = { git = "https://github.com/Sosthene00/spdk", rev = "6a2af84fa48b5313dea1acd678b05480e9f9e01d" }
+tokio = { version = "1", features = ["io-util", "net", "time"] }
