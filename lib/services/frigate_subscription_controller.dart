@@ -382,6 +382,15 @@ class FrigateSubscriptionController {
   /// the caller — the eviction is best-effort UI hygiene, not a sync
   /// write. Does NOT touch the subscription, the confirmation monitor or
   /// the writer lease (a live writer keeps ownership of its claims, B2.3).
+  ///
+  /// Deliberate invariant (dsh review m-1, t_b4992a7d): unlike the other
+  /// sync-state write sites, there is NO writerLease.ensureOwnership()
+  /// guard here — and there must not be one. The only sanctioned caller
+  /// context is a noService apply outcome, where the lease is UNHELD by
+  /// definition (no host, no service); an ensureOwnership check would
+  /// throw and the eviction would never run in exactly the case that
+  /// needs it. If a future caller wants this under a live writer, that is
+  /// an owner ruling first — not a silent widening of this seam.
   Future<void> dropPendingClaims() async {
     try {
       final candidatesRepository = FrigateCandidatesRepository.instance;

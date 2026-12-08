@@ -90,6 +90,13 @@ void main() {
     await SharedPreferencesAsync().clear();
   });
 
+  // dsh nit-3 (t_b4992a7d): the DB override must never leak across tests —
+  // tests 1-2 run the DB-less path and would hit a stale override against a
+  // closed database if an expectation between seeding and cleanup throws.
+  tearDown(() {
+    FrigateCandidatesRepository.testDatabaseOverride = null;
+  });
+
   /// Wallet on frigate (the repro precondition), then switch to blindbit.
   /// With [pressSave] the save tap runs inside the caller's own runAsync
   /// (real-async DB cleanup in the screen hangs a FakeAsync pumpAndSettle,
@@ -261,7 +268,6 @@ void main() {
             'delivered, only the stale pending claims are cleared');
 
     await tester.runAsync(() async {
-      FrigateCandidatesRepository.testDatabaseOverride = null;
       await db.close();
       await tmpDir.delete(recursive: true);
     });
@@ -298,7 +304,7 @@ void main() {
       await frigateState.refresh();
     });
 
-    await saveBlindbitSwitch(
+    final controller = await saveBlindbitSwitch(
       tester,
       result: BackendApplyResult.hostError,
       onApply: () {},
@@ -310,6 +316,15 @@ void main() {
     });
     await tester.pumpAndSettle();
 
+    expect(controller.stopCalls, 0,
+        reason: 'a live-writer outcome must never regress to the '
+            'pre-t_86680077 stop fallback either (B2.3)');
+    final pendingAfter = await tester.runAsync(() =>
+        FrigateCandidatesRepository.instance.getPendingCandidates());
+    expect(pendingAfter, hasLength(1),
+        reason: 'the registry must be UNTOUCHED under a live-writer '
+            'outcome — the screen did not even try to evict (dsh m-2): '
+            'the lease-holding writer owns the pending claims');
     expect(frigateState.pendingBalanceSat, 5000,
         reason: 'hostError means a writer may still hold the lease with a '
             'live frigate scanner — the screen must not drop ITS pending '
@@ -318,7 +333,6 @@ void main() {
     expect(find.text(backendApplyDivergenceMessage), findsOneWidget);
 
     await tester.runAsync(() async {
-      FrigateCandidatesRepository.testDatabaseOverride = null;
       await db.close();
       await tmpDir.delete(recursive: true);
     });
