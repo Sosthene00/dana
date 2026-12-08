@@ -87,8 +87,12 @@ class ForegroundSyncService {
       _adapter = adapter;
 
   @visibleForTesting
-  static void resetServiceAdapter() =>
-      _adapter = const _PluginForegroundServiceAdapter();
+  static void resetServiceAdapter() {
+    _adapter = const _PluginForegroundServiceAdapter();
+    // dsh M-3: the apply-outcome waiters belong to the replaced adapter's
+    // service — a reset must not leak them across suites.
+    _pendingApplyOutcomes.clear();
+  }
 
   /// Call once at app startup, before runApp().
   static void initialize() {
@@ -150,29 +154,41 @@ class ForegroundSyncService {
       return BackendApplyResult.noService;
     }
     _ensureApplyOutcomeCallback();
+    final id = _nextApplyRequestId++;
     final outcome = Completer<bool>();
-    _pendingApplyOutcome = outcome;
-    await _adapter.sendDataToTask({bgKeyApplyBackend: true});
+    _pendingApplyOutcomes[id] = outcome;
+    // dsh m-3: the isRunning probe above narrows but cannot close the
+    // window of a service dying between probe and send; a send-side drop
+    // is absorbed by the outcome wait below and surfaces as failed.
+    await _adapter
+        .sendDataToTask({bgKeyApplyBackend: true, bgKeyApplyBackendId: id});
     final applied =
-        await outcome.future.timeout(applyOutcomeWait, onTimeout: () => false);
-    if (identical(_pendingApplyOutcome, outcome)) {
-      _pendingApplyOutcome = null;
+        await outcome.future.timeout(applyOutcomeWait, onTimeout: () {
+      _pendingApplyOutcomes.remove(id);
+      return false;
+    });
+    if (applied) {
+      Logger().i('applyBackend outcome from the service: swap applied');
+    } else {
+      Logger().w('applyBackend outcome from the service: swap FAILED');
     }
-    Logger().i(
-        'applyBackend outcome from the service: ${applied ? 'swap applied' : 'swap FAILED'}');
     return applied ? BackendApplyResult.delivered : BackendApplyResult.failed;
   }
 
-  /// The request awaiting the service's swap outcome, if any. Armed by
-  /// [requestApplyBackend], completed by [handleApplyOutcomeData].
-  static Completer<bool>? _pendingApplyOutcome;
+  /// Requests awaiting the service's swap outcome, keyed by request id
+  /// (dsh B-1: overlapping applies each get their own completer — a newer
+  /// request can neither clobber an older one nor inherit its outcome, and
+  /// a stale message can never misroute).
+  static final Map<int, Completer<bool>> _pendingApplyOutcomes = {};
+  static int _nextApplyRequestId = 0;
   static bool _applyOutcomeCallbackRegistered = false;
 
   /// How long the request waits for the service's swap outcome before it
   /// gives up and reports [BackendApplyResult.failed]. Generous relative
   /// to the host's 10 s drain timeout (M-a) so an honest slow swap is
-  /// never misreported; the caller's own apply timeout (the screen's 10 s
-  /// default) stays the tighter bound. Test seam: shorten it.
+  /// never misreported; the screen's default apply timeout (20 s, dsh
+  /// M-1) is the LOOSER bound, so this backstop fires first on a wedged
+  /// apply. Test seam: shorten it.
   @visibleForTesting
   static Duration applyOutcomeWait = const Duration(seconds: 15);
 
@@ -191,18 +207,30 @@ class ForegroundSyncService {
     FlutterForegroundTask.addTaskDataCallback(handleApplyOutcomeData);
   }
 
-  /// Apply-outcome leg of the service→main data contract: completes the
-  /// pending request with the swap result (true = swap completed). Exposed
-  /// for the adapter fake (foreground_service_lifecycle_test.dart), which
+  /// Apply-outcome leg of the service→main data contract: resolves the
+  /// request whose id matches the echoed bgKeyApplyBackendId. Exposed for
+  /// the adapter fake (foreground_service_lifecycle_test.dart), which
   /// stands in for the live service.
   @visibleForTesting
   static void handleApplyOutcomeData(Object data) {
     if (data is! Map || !data.containsKey(bgKeyApplyBackendResult)) return;
-    final pending = _pendingApplyOutcome;
-    _pendingApplyOutcome = null;
-    if (pending != null && !pending.isCompleted) {
-      pending.complete(data[bgKeyApplyBackendResult] == true);
+    // dsh m-2: a malformed payload is logged and dropped, never silently
+    // read as a failure (house style: ChainTipWire.tryFromWire).
+    final applied = data[bgKeyApplyBackendResult];
+    if (applied is! bool) {
+      Logger().w('applyBackend outcome with non-bool payload dropped: $data');
+      return;
     }
+    final id = data[bgKeyApplyBackendId];
+    final pending = (id is int) ? _pendingApplyOutcomes.remove(id) : null;
+    if (pending == null) {
+      // dsh M-4: a stale or unknown outcome (service restart replay,
+      // already-timed-out request) is named in the log, never misrouted.
+      Logger().w('applyBackend outcome for unknown/timed-out request id $id '
+          'dropped (outcome: $applied)');
+      return;
+    }
+    if (!pending.isCompleted) pending.complete(applied);
   }
 }
 

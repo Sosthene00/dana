@@ -161,7 +161,7 @@ class SynchronizationTaskHandler extends TaskHandler {
         // completer.
       } else if (data[bgKeyApplyBackend] == true) {
         Logger().i('[BG] apply backend requested by the main isolate');
-        unawaited(_applyBackend());
+        unawaited(_applyBackend(data[bgKeyApplyBackendId] as int?));
       } else {
         Logger().e('[BG] invalid data received: $data');
       }
@@ -184,7 +184,7 @@ class SynchronizationTaskHandler extends TaskHandler {
   /// ({bgKeyApplyBackendResult: bool}) — a request that was received but
   /// whose swap then failed (drain timeout, empty slot) must be surfaceable
   /// by the UI, never vanish into a log line.
-  Future<void> _applyBackend() async {
+  Future<void> _applyBackend(int? requestId) async {
     bool applied;
     try {
       await applyToHost();
@@ -193,7 +193,20 @@ class SynchronizationTaskHandler extends TaskHandler {
       Logger().e('[BG] apply backend failed: $e');
       applied = false;
     }
-    deliverToMain({bgKeyApplyBackendResult: applied});
+    // Echo the request id (dsh B-1/M-4) so the main isolate can route the
+    // outcome to exactly the request that sent it; deliverToMain's result
+    // is observed (dsh n-1) — a dropped outcome is named, never silent.
+    final sent = deliverToMain(requestId == null
+        ? {bgKeyApplyBackendResult: applied}
+        : {
+            bgKeyApplyBackendResult: applied,
+            bgKeyApplyBackendId: requestId,
+          });
+    if (!sent) {
+      Logger().w('[BG] apply backend outcome NOT delivered to the main '
+          'isolate (main-isolate port missing) — the UI will surface the '
+          'divergence from its own apply timeout');
+    }
   }
 
   /// The swap itself. Test seam: the apply-outcome wire test subclasses the
