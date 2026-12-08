@@ -68,12 +68,37 @@ class FrigateSubscriptionController {
   StreamSubscription<FrigateEventDto>? _events;
   bool _starting = false;
 
+  /// The epoch of the subscription instance this controller (re)started
+  /// (t_f676e7eb, ported to the one-host lineage by t_197eac90), captured
+  /// after each successful start. The controller's teardown leg presents
+  /// this token to the Rust guard: a stop for a STALE epoch — a dying
+  /// service isolate's late stop landing after a newer wake already
+  /// re-subscribed, or the failed swap's delayed stop leg — is a no-op, so
+  /// the stop-vs-start race can no longer kill the newborn subscription.
+  /// Null when this controller never started one (legacy unconditional
+  /// stop preserved for that case).
+  int? _ownedEpoch;
+
+  /// Bound on each non-critical teardown leg of [stopSubscription] (the
+  /// event-stream cancel and the confirmation monitor's electrum teardown,
+  /// t_197eac90). The device showed a wedged electrum close stalling the
+  /// whole backend swap past the host's 10 s drain bound (M-a: swap failed,
+  /// slot left empty). The Rust-held subscription stop is NOT bounded — it
+  /// is synchronous and runs FIRST, before any leg that can hang.
+  final Duration stopLegTimeout;
+
+  /// Test seam: the epoch of the instance this controller (re)started,
+  /// without driving a full [start]. Never set outside tests.
+  @visibleForTesting
+  set ownedEpochForTest(int? value) => _ownedEpoch = value;
+
   FrigateSubscriptionController({
     required FrigateState frigateState,
     FrigateEventHandler? handler,
     FrigateConfirmationMonitor? confirmationMonitor,
     this.writerLease,
     FrigateWarningGate? warningGate,
+    this.stopLegTimeout = const Duration(seconds: 5),
 
     /// Called when a candidate graduated into `owned_outputs` (B3.3) — the
     /// app refreshes the confirmed balance from the repository.
@@ -184,6 +209,11 @@ class FrigateSubscriptionController {
         startHeight: startHeight,
         ownedOutputs: ownedOutputs,
       );
+      // t_f676e7eb: capture the epoch AFTER the Rust wake guard ran — a
+      // superseding wake minted a NEW instance (new epoch), a warm wake
+      // kept the held instance's; either way this is the instance this
+      // controller's teardown leg may stop.
+      _ownedEpoch = await frigate_api.frigateSubscriptionEpoch();
       await _frigateState.refresh();
       // t_113b55d2 log-hygiene: this line must not claim success — the Rust
       // wake guard (B1.3) may legitimately keep or supersede the held
@@ -241,8 +271,8 @@ class FrigateSubscriptionController {
       _frigateState.applyLifecycle(event);
       // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
       // LIVE tip to the caller — the fg-service wiring ships it to the
-      // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
-      // it to ChainState directly. Well-formed tips only: the B5.5 payload
+      // main isolate ({bgKeyChainTip: h}), the in-process wiring applies it
+      // to ChainState directly. Well-formed tips only: the B5.5 payload
       // guard is reused so a foreign/malformed tip never crosses this seam.
       if (event case FrigateEventDto_Tip(:final height, :final hash)
           when FrigateState.validateTip(height, hash) == null) {
@@ -263,11 +293,49 @@ class FrigateSubscriptionController {
   /// scanner (B1.7) uses this: a backend swap must stop the occupant while
   /// the lease stays held (soak criterion 2) — the host releases the lease
   /// itself, only via [stop] (B2.8).
+  ///
+  /// t_197eac90 ordering: the Rust-held subscription stops FIRST — it is
+  /// synchronous and cannot hang, and stopping it before any awaitable leg
+  /// closes the stale-stop window (a delayed leg landing after a newer wake
+  /// re-subscribed killed the newborn subscription 3 ms after start on the
+  /// device). The event-stream cancel and the monitor's electrum teardown
+  /// are each bounded by [stopLegTimeout]: a wedged electrum close may
+  /// never again stall a backend swap past the host's drain bound (M-a).
   Future<void> stopSubscription() async {
-    await _events?.cancel();
+    // t_f676e7eb: an epoch-owning controller stops ONLY the subscription
+    // instance it (re)started — a stale teardown leg can no longer kill a
+    // subscription a newer wake created. A controller that never captured
+    // an epoch keeps the legacy unconditional stop.
+    final ownedEpoch = _ownedEpoch;
+    if (ownedEpoch != null) {
+      final stopped =
+          await frigate_api.stopFrigateSubscriptionIfEpoch(epoch: ownedEpoch);
+      if (!stopped) {
+        Logger().i('frigate stop: held subscription is not the instance '
+            'this controller started (epoch $ownedEpoch) — stale teardown '
+            'leg ignored (t_f676e7eb)');
+      }
+    } else {
+      await frigate_api.stopFrigateSubscription();
+    }
+
+    try {
+      await _events?.cancel().timeout(stopLegTimeout);
+    } on TimeoutException {
+      Logger().w('frigate stop: event-stream cancel did not finish within '
+          '${stopLegTimeout.inSeconds}s — detaching anyway (t_197eac90); '
+          'an in-flight event handler may still complete in the background');
+    }
     _events = null;
-    await _monitor.stop();
-    await frigate_api.stopFrigateSubscription();
+
+    try {
+      await _monitor.stop().timeout(stopLegTimeout);
+    } on TimeoutException {
+      Logger().w('frigate stop: confirmation monitor teardown did not finish '
+          'within ${stopLegTimeout.inSeconds}s — proceeding anyway '
+          '(t_197eac90); a wedged electrum close must never stall a backend '
+          'swap (the monitor is flagged stopped and its timers are dead)');
+    }
   }
 
   Future<void> stop() async {
