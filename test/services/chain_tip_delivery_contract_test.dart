@@ -167,12 +167,21 @@ class _RecordingRustApi implements RustLibApi {
   int getChainHeightCalls = 0;
   final List<String> unexpectedApiCalls = [];
 
+  // t_197eac90 epoch-capture seam (dsh review): start() must probe the
+  // Rust epoch and the epoch-owned teardown must present it.
+  int frigateEpochCalls = 0;
+  int stopIfEpochCalls = 0;
+  final List<int> stopIfEpochEpochs = [];
+
   int blindbitTip = _staleBlindbitTip;
 
   void reset() {
     wallet.startSubscriptionCalls = 0;
     checkNetworkCalls = 0;
     getChainHeightCalls = 0;
+    frigateEpochCalls = 0;
+    stopIfEpochCalls = 0;
+    stopIfEpochEpochs.clear();
     unexpectedApiCalls.clear();
     blindbitTip = _staleBlindbitTip;
   }
@@ -230,12 +239,18 @@ class _RecordingRustApi implements RustLibApi {
       wallet.startSubscriptionCalls > 0;
 
   @override
-  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async => 1;
+  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async {
+    frigateEpochCalls++;
+    return 1;
+  }
 
   @override
   Future<bool> crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(
-          {required int epoch}) async =>
-      wallet.startSubscriptionCalls > 0;
+      {required int epoch}) async {
+    stopIfEpochCalls++;
+    stopIfEpochEpochs.add(epoch);
+    return wallet.startSubscriptionCalls > 0;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -359,6 +374,19 @@ void main() {
       // graceful teardown: release the writer lease and stop the monitor's
       // timers so no pending callback writes after the db closes
       await handler.onDestroy(DateTime.now(), false);
+
+      // t_197eac90 epoch-capture seam (dsh review): start() captured the
+      // Rust epoch, and the teardown leg presented THAT epoch — if the
+      // capture line were dropped the guard would degenerate to the
+      // legacy unconditional stop (the kill-the-newborn bug this card
+      // closes) with every other assertion still passing.
+      expect(api.frigateEpochCalls, greaterThanOrEqualTo(1),
+          reason: 'controller.start() must capture the Rust subscription '
+              'epoch (t_f676e7eb)');
+      expect(api.stopIfEpochCalls, 1);
+      expect(api.stopIfEpochEpochs, [1],
+          reason: 'the teardown leg must present the captured epoch, not '
+              'an unconditional stop');
     });
   });
 
