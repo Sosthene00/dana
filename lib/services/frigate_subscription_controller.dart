@@ -70,14 +70,28 @@ class FrigateSubscriptionController {
   bool _starting = false;
 
   /// The epoch of the subscription instance this controller (re)started
-  /// (t_f676e7eb), captured after each successful start. The controller's
-  /// teardown leg presents this token to the Rust guard: a stop for a
-  /// STALE epoch — a dying service isolate's late onDestroy stop landing
-  /// after a newer wake already re-subscribed — is a no-op, so the
-  /// reset/restore race can no longer kill the newborn subscription.
+  /// (t_f676e7eb, ported to the one-host lineage by t_197eac90), captured
+  /// after each successful start. The controller's teardown leg presents
+  /// this token to the Rust guard: a stop for a STALE epoch — a dying
+  /// service isolate's late stop landing after a newer wake already
+  /// re-subscribed, or the failed swap's delayed stop leg — is a no-op, so
+  /// the stop-vs-start race can no longer kill the newborn subscription.
   /// Null when this controller never started one (legacy unconditional
   /// stop preserved for that case).
   int? _ownedEpoch;
+
+  /// Bound on each non-critical teardown leg of [stopSubscription] (the
+  /// event-stream cancel and the confirmation monitor's electrum teardown,
+  /// t_197eac90). The device showed a wedged electrum close stalling the
+  /// whole backend swap past the host's 10 s drain bound (M-a: swap failed,
+  /// slot left empty). The Rust-held subscription stop is NOT bounded — it
+  /// is synchronous and runs FIRST, before any leg that can hang.
+  final Duration stopLegTimeout;
+
+  /// Test seam: the epoch of the instance this controller (re)started,
+  /// without driving a full [start]. Never set outside tests.
+  @visibleForTesting
+  set ownedEpochForTest(int? value) => _ownedEpoch = value;
 
   FrigateSubscriptionController({
     required FrigateState frigateState,
@@ -85,6 +99,7 @@ class FrigateSubscriptionController {
     FrigateConfirmationMonitor? confirmationMonitor,
     this.writerLease,
     FrigateWarningGate? warningGate,
+    this.stopLegTimeout = const Duration(seconds: 5),
 
     /// Called when a candidate graduated into `owned_outputs` (B3.3) — the
     /// app refreshes the confirmed balance from the repository.
@@ -272,8 +287,8 @@ class FrigateSubscriptionController {
       _frigateState.applyLifecycle(event);
       // B4.5 (defect C, 2026-11-30 clean-stack run): forward the scanner's
       // LIVE tip to the caller — the fg-service wiring ships it to the
-      // main isolate ({bgKeyChainTip: h}), the in-process wiring applies
-      // it to ChainState directly. Well-formed tips only: the B5.5 payload
+      // main isolate ({bgKeyChainTip: h}), the in-process wiring applies it
+      // to ChainState directly. Well-formed tips only: the B5.5 payload
       // guard is reused so a foreign/malformed tip never crosses this seam.
       if (event case FrigateEventDto_Tip(:final height, :final hash)
           when FrigateState.validateTip(height, hash) == null) {
@@ -294,38 +309,19 @@ class FrigateSubscriptionController {
   /// scanner (B1.7) uses this: a backend swap must stop the occupant while
   /// the lease stays held (soak criterion 2) — the host releases the lease
   /// itself, only via [stop] (B2.8).
+  ///
+  /// t_197eac90 ordering: the Rust-held subscription stops FIRST — it is
+  /// synchronous and cannot hang, and stopping it before any awaitable leg
+  /// closes the stale-stop window (a delayed leg landing after a newer wake
+  /// re-subscribed killed the newborn subscription 3 ms after start on the
+  /// device). The event-stream cancel and the monitor's electrum teardown
+  /// are each bounded by [stopLegTimeout]: a wedged electrum close may
+  /// never again stall a backend swap past the host's drain bound (M-a).
   Future<void> stopSubscription() async {
-    await _events?.cancel();
-    _events = null;
-    await _monitor.stop();
-    // t_86680077 (backend switch): leaving the frigate path drops the
-    // path's unconfirmed claims (B3.5 eviction semantics — a re-subscribe
-    // re-delivers the mempool snapshot and re-pends them via the B3.4
-    // upsert). Without this the registry rows AND the in-memory
-    // pendingBalanceSat survive the switch: no frigate event can clear
-    // them anymore (the subscription is gone) and the blindbit path never
-    // touches the B4.1 line, so the pending balance ghosts on the main
-    // screen until the next app restart (owner repro 2026-12-07). Runs
-    // while the writer lease is still held (B2.8) — stopSubscription does
-    // not release it; the host does, only via [stop]. The refresh + B2.2
-    // ping below re-read the now-clean registry — the t_e1a23b52 guard
-    // pattern (no pending leg re-seeds the line).
-    try {
-      final candidatesRepository = FrigateCandidatesRepository.instance;
-      for (final candidate
-          in await candidatesRepository.getPendingCandidates()) {
-        await candidatesRepository.markDropped(candidate.txid, candidate.vout);
-      }
-    } catch (e) {
-      Logger().e('frigate stop: dropping pending candidates failed: $e');
-    }
-    await _frigateState.refresh();
-    onEventProcessed?.call();
     // t_f676e7eb: an epoch-owning controller stops ONLY the subscription
     // instance it (re)started — a stale teardown leg can no longer kill a
-    // subscription a newer wake created (the reset/restore race). A
-    // controller that never captured an epoch keeps the legacy
-    // unconditional stop.
+    // subscription a newer wake created. A controller that never captured
+    // an epoch keeps the legacy unconditional stop.
     final ownedEpoch = _ownedEpoch;
     if (ownedEpoch != null) {
       final stopped =
@@ -338,6 +334,49 @@ class FrigateSubscriptionController {
     } else {
       await frigate_api.stopFrigateSubscription();
     }
+
+    try {
+      await _events?.cancel().timeout(stopLegTimeout);
+    } on TimeoutException {
+      Logger().w('frigate stop: event-stream cancel did not finish within '
+          '${stopLegTimeout.inSeconds}s — detaching anyway (t_197eac90); '
+          'an in-flight event handler may still complete in the background');
+    }
+    _events = null;
+
+    try {
+      await _monitor.stop().timeout(stopLegTimeout);
+    } on TimeoutException {
+      Logger().w('frigate stop: confirmation monitor teardown did not finish '
+          'within ${stopLegTimeout.inSeconds}s — proceeding anyway '
+          '(t_197eac90); a wedged electrum close must never stall a backend '
+          'swap (the monitor is flagged stopped and its timers are dead)');
+    }
+
+    // t_86680077 (backend switch): leaving the frigate path drops the
+    // path's unconfirmed claims (B3.5 eviction semantics — a re-subscribe
+    // re-delivers the mempool snapshot and re-pends them via the B3.4
+    // upsert). Without this the registry rows AND the in-memory
+    // pendingBalanceSat survive the switch: no frigate event can clear
+    // them anymore (the subscription is gone) and the blindbit path never
+    // touches the B4.1 line, so the pending balance ghosts on the main
+    // screen until the next app restart (owner repro 2026-12-07). Runs
+    // after the Rust stop and the bounded monitor teardown, while the
+    // writer lease is still held (B2.8) — stopSubscription does not
+    // release it; the host does, only via [stop]. The refresh + B2.2 ping
+    // below re-read the now-clean registry — the t_e1a23b52 guard pattern
+    // (no pending leg re-seeds the line).
+    try {
+      final candidatesRepository = FrigateCandidatesRepository.instance;
+      for (final candidate
+          in await candidatesRepository.getPendingCandidates()) {
+        await candidatesRepository.markDropped(candidate.txid, candidate.vout);
+      }
+    } catch (e) {
+      Logger().e('frigate stop: dropping pending candidates failed: $e');
+    }
+    await _frigateState.refresh();
+    onEventProcessed?.call();
   }
 
   Future<void> stop() async {
