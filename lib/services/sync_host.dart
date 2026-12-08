@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:danawallet/generated/rust/api/wallet.dart';
+import 'package:danawallet/generated/rust/api/wallet/frigate.dart'
+    as frigate_api;
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/services/frigate_subscription_controller.dart';
 import 'package:danawallet/services/sync_engine.dart';
@@ -90,7 +92,22 @@ class FrigateScanner implements SyncScanner {
 
   @override
   Future<void> wake() async {
-    if (_controller.isRunning) return;
+    if (_controller.isRunning) {
+      // t_f676e7eb zombie guard (ported to the one-host wake seam by
+      // t_197eac90): Dart-side stream liveness is not Rust-side liveness.
+      // A subscription killed Rust-side — a stale teardown leg, a server
+      // death — leaves the Dart event stream open, so the B1.3 warm-wake
+      // guard would swallow every re-subscribe and the wallet looks alive
+      // while NO scanner runs (the exact "looks alive, holds no
+      // subscription" zombie signature from the t_29a4b0f8 soak). Key the
+      // warm-wake no-op on the LIVE Rust subscription; when it is dead,
+      // run the single ordered teardown->re-subscribe transition.
+      if (await frigate_api.isFrigateSubscriptionRunning()) return;
+      Logger().w('frigate scanner: Dart event stream open but NO live Rust '
+          'subscription — zombie, re-running the teardown->re-subscribe '
+          'transition (t_f676e7eb)');
+      await _controller.stopSubscription();
+    }
     await _controller.start();
   }
 

@@ -143,6 +143,10 @@ class _RecordingRustApi implements RustLibApi {
 
   int tip = 500;
 
+  /// Rust-side subscription liveness for the zombie-guard tests
+  /// (t_f676e7eb): true = a live subscription is held.
+  bool frigateSubscriptionLive = true;
+
   void reset() {
     wallet.syncCalls = 0;
     wallet.fromHeight = null;
@@ -156,6 +160,7 @@ class _RecordingRustApi implements RustLibApi {
     spendKeyDecodes = 0;
     checkNetworkCalls = 0;
     getChainHeightCalls = 0;
+    frigateSubscriptionLive = true;
     unexpectedApiCalls.clear();
   }
 
@@ -189,6 +194,18 @@ class _RecordingRustApi implements RustLibApi {
 
   @override
   Future<void> crateApiWalletFrigateStopFrigateSubscription() async {}
+
+  @override
+  Future<bool> crateApiWalletFrigateIsFrigateSubscriptionRunning() async =>
+      frigateSubscriptionLive;
+
+  @override
+  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async => 1;
+
+  @override
+  Future<bool> crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(
+          {required int epoch}) async =>
+      frigateSubscriptionLive;
 
   @override
   Future<bool> crateApiChainCheckNetwork(
@@ -481,6 +498,60 @@ void main() {
       expect(api.wallet.frigateHostUrl, '127.0.0.1:50002');
       // no wallet state rebuilt or lost across the switch
       expect(await WalletRepository.instance.readLastSync(), 100);
+    });
+  });
+
+  group('t_f676e7eb zombie guard: scanner wake keys on LIVE-subscription state',
+      () {
+    test('a wake with the Dart stream open but NO live Rust subscription '
+        're-subscribes instead of being swallowed by the warm-wake guard',
+        () async {
+      await seedPrefs({_keyNetwork: 'regtest', _keyLastSync: 100});
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.frigate);
+      await SettingsRepository.instance.setFrigateUrl('127.0.0.1:50002');
+      final host = buildHost();
+      await host.start();
+      expect(api.wallet.frigateStartCalls, 1,
+          reason: 'fixture control: the subscription started once');
+      api.wallet.frigateStartCalls = 0;
+
+      // the zombie: the Rust-held subscription died (stale stop leg /
+      // server death) while the Dart-side event stream is still open —
+      // the wallet looks alive and holds no subscription.
+      api.frigateSubscriptionLive = false;
+
+      await host.wake();
+
+      expect(api.wallet.frigateStartCalls, 1,
+          reason: 'the wake must re-subscribe — a warm-wake no-op here is '
+              'the exact zombie signature (looks alive, holds no '
+              'subscription, wallet silent)');
+      expect(api.checkNetworkCalls, 0,
+          reason: 'no blindbit work may be triggered by the zombie guard');
+      expect(api.wallet.syncCalls, 0,
+          reason: 'no blindbit batch scan (B1.2) — the fix is a '
+              'teardown->re-subscribe of the frigate scanner itself');
+    });
+
+    test('a wake over a LIVE subscription stays a warm-wake no-op (B1.3)',
+        () async {
+      await seedPrefs({_keyNetwork: 'regtest', _keyLastSync: 100});
+      await SettingsRepository.instance
+          .setChainBackend(ChainBackendKind.frigate);
+      await SettingsRepository.instance.setFrigateUrl('127.0.0.1:50002');
+      final host = buildHost();
+      await host.start();
+      expect(api.wallet.frigateStartCalls, 1,
+          reason: 'fixture control: the subscription started once');
+      api.wallet.frigateStartCalls = 0;
+
+      // liveness untouched — the wake must stay a no-op (B1.3)
+      await host.wake();
+
+      expect(api.wallet.frigateStartCalls, 0,
+          reason: 'B1.3: an identical wake over a LIVE subscription must '
+              'not tear down and re-subscribe');
     });
   });
 }
