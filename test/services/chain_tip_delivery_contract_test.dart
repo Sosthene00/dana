@@ -221,6 +221,22 @@ class _RecordingRustApi implements RustLibApi {
   @override
   Future<void> crateApiWalletFrigateStopFrigateSubscription() async {}
 
+  // t_197eac90 zombie-guard surface (ported to the one-host lineage): the
+  // wake seam and the epoch-owning teardown leg. The fake Rust side reports
+  // the subscription live once this fake wallet has (re)started it — same
+  // shape as the gate-test fixture (sync_engine_backend_gate_test.dart).
+  @override
+  Future<bool> crateApiWalletFrigateIsFrigateSubscriptionRunning() async =>
+      wallet.startSubscriptionCalls > 0;
+
+  @override
+  Future<int> crateApiWalletFrigateFrigateSubscriptionEpoch() async => 1;
+
+  @override
+  Future<bool> crateApiWalletFrigateStopFrigateSubscriptionIfEpoch(
+          {required int epoch}) async =>
+      wallet.startSubscriptionCalls > 0;
+
   @override
   dynamic noSuchMethod(Invocation invocation) {
     Logger().e('RustLib mock: unexpected call ${invocation.memberName} '
