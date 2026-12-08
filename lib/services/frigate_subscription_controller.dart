@@ -366,6 +366,23 @@ class FrigateSubscriptionController {
     // release it; the host does, only via [stop]. The refresh + B2.2 ping
     // below re-read the now-clean registry — the t_e1a23b52 guard pattern
     // (no pending leg re-seeds the line).
+    await dropPendingClaims();
+  }
+
+  /// t_b4992a7d: the t_86680077 pending-claim eviction semantics, callable
+  /// WITHOUT a live subscription or a writer lease. Drops every pending
+  /// frigate candidate (B3.5 eviction — a re-subscribe re-pends them via
+  /// the B3.4 upsert), re-reads the registry into FrigateState and fires
+  /// the B2.2 onEventProcessed ping. The screen runs this directly on a
+  /// noService apply outcome, where nobody holds the writer lease and no
+  /// frigate event could ever clear the B4.1 line again.
+  ///
+  /// Both legs are failure-contained (the processEvent contract pattern):
+  /// a missing database or a wedged refresh logs loudly and never blocks
+  /// the caller — the eviction is best-effort UI hygiene, not a sync
+  /// write. Does NOT touch the subscription, the confirmation monitor or
+  /// the writer lease (a live writer keeps ownership of its claims, B2.3).
+  Future<void> dropPendingClaims() async {
     try {
       final candidatesRepository = FrigateCandidatesRepository.instance;
       for (final candidate
@@ -375,7 +392,11 @@ class FrigateSubscriptionController {
     } catch (e) {
       Logger().e('frigate stop: dropping pending candidates failed: $e');
     }
-    await _frigateState.refresh();
+    try {
+      await _frigateState.refresh();
+    } catch (e) {
+      Logger().e('frigate stop: FrigateState refresh failed: $e');
+    }
     onEventProcessed?.call();
   }
 

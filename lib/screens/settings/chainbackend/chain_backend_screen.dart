@@ -4,6 +4,7 @@ import 'package:danawallet/global_functions.dart';
 import 'package:danawallet/repositories/frigate_disclosure_repository.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/services/backend_apply_result.dart';
+import 'package:danawallet/services/frigate_subscription_controller.dart';
 import 'package:danawallet/services/frigate_url_probe.dart';
 import 'package:danawallet/services/sync_orchestrator.dart';
 import 'package:danawallet/states/chain_state.dart';
@@ -172,10 +173,23 @@ class _ChainBackendScreenState extends State<ChainBackendScreen> {
   /// a not-delivered outcome (service path dropped, host error, timeout)
   /// is surfaced inline (M-c: never a silent pop) and the save button is
   /// re-enabled so the user can retry.
+  ///
+  /// t_b4992a7d (regression vs 67b6bfe2): on noService nobody holds the
+  /// writer lease — no in-process host, no foreground service — so the
+  /// swap's pending-claim drop (t_86680077 semantics) never runs while the
+  /// switch to blindbit is already committed: the B4.1 pending line ghosts
+  /// until app restart. The eviction runs here directly, WITHOUT touching
+  /// any subscription or the lease. Live-writer outcomes (hostError,
+  /// failed, timeout) keep the line: the lease-holding writer owns the
+  /// pending claims (B2.3) and may still confirm them. (Owner ruling
+  /// pending on widening the cleanup beyond noService.)
   Future<bool> _applyCommittedBackend() async {
+    final controller =
+        Provider.of<FrigateSubscriptionController?>(context, listen: false);
+    BackendApplyResult? result;
     bool applied;
     try {
-      final result = await _apply().timeout(widget.applyTimeout);
+      result = await _apply().timeout(widget.applyTimeout);
       if (!result.isDelivered) {
         Logger().w('applyBackend not delivered: ${result.name}');
       }
@@ -189,6 +203,17 @@ class _ChainBackendScreenState extends State<ChainBackendScreen> {
       applied = false;
     }
     if (!applied && mounted) {
+      if (result == BackendApplyResult.noService) {
+        try {
+          final kind = await _settings.getChainBackend();
+          if (kind == ChainBackendKind.blindbit) {
+            await controller?.dropPendingClaims();
+          }
+        } catch (e) {
+          Logger().w('pending-claim cleanup after a noService apply '
+              'failed: $e');
+        }
+      }
       setState(() {
         _inlineError = backendApplyDivergenceMessage;
         _saving = false;

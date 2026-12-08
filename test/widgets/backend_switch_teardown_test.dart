@@ -10,7 +10,20 @@
 // swaps scanners (and drops the pending line inside stopSubscription). A
 // not-delivered apply stays on screen with the divergence message instead
 // of falling back to an in-process stop.
+//
+// t_b4992a7d (regression vs 67b6bfe2): on the noService outcome nobody
+// holds the writer lease — no host, no foreground service — so the swap's
+// pending-claim drop (t_86680077 semantics) never runs and the B4.1 line
+// ghosts until app restart. The screen now runs the eviction semantics
+// directly on noService (WITHOUT touching any subscription or the lease).
+// Live-writer outcomes (hostError/failed/timeout) keep the line: the
+// lease-holding writer owns the pending claims (B2.3).
 
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:danawallet/repositories/database_helper.dart';
+import 'package:danawallet/repositories/frigate_candidates_repository.dart';
 import 'package:danawallet/repositories/settings_repository.dart';
 import 'package:danawallet/screens/settings/chainbackend/chain_backend_screen.dart';
 import 'package:danawallet/services/backend_apply_result.dart';
@@ -23,10 +36,29 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+/// Applies the real migration assets from the repo (same recipe as
+/// test/repositories/frigate_candidates_test.dart).
+Future<void> applyMigrations(Database db) async {
+  final dir = Directory('assets/sql/migrations');
+  final files = dir.listSync().whereType<File>().toList()
+    ..sort((a, b) => a.path.compareTo(b.path));
+  for (final f in files) {
+    final sql = await f.readAsString();
+    for (final stmt in splitSqlStatements(sql)) {
+      await db.execute(stmt);
+    }
+  }
+}
+
+const _pendingTxid =
+    'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
 
 /// Controller stub: the screen must not touch stop() on a backend switch.
 class _RecordingController extends FrigateSubscriptionController {
-  _RecordingController() : super(frigateState: FrigateState());
+  _RecordingController({FrigateState? frigateState})
+      : super(frigateState: frigateState ?? FrigateState());
 
   int stopCalls = 0;
 
@@ -59,20 +91,25 @@ void main() {
   });
 
   /// Wallet on frigate (the repro precondition), then switch to blindbit.
+  /// With [pressSave] the save tap runs inside the caller's own runAsync
+  /// (real-async DB cleanup in the screen hangs a FakeAsync pumpAndSettle,
+  /// see the confirm_wallet_deletion_test zone note).
   Future<_RecordingController> saveBlindbitSwitch(
     WidgetTester tester, {
     required BackendApplyResult result,
     required void Function() onApply,
+    _RecordingController? controller,
+    bool pressSave = true,
   }) async {
     await SettingsRepository.instance
         .setChainBackend(ChainBackendKind.frigate);
     await SettingsRepository.instance.setFrigateUrl('frigate.lan:50002');
 
-    final controller = _RecordingController();
+    final actualController = controller ?? _RecordingController();
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(
             body: MultiProvider(providers: [
-      Provider<FrigateSubscriptionController>.value(value: controller),
+      Provider<FrigateSubscriptionController>.value(value: actualController),
       ChangeNotifierProvider<ChainState>.value(value: _FakeChainState()),
     ], child: ChainBackendScreen(
         probe: (url) async {},
@@ -85,10 +122,12 @@ void main() {
     await tester.tap(find.text('Blindbit'));
     await tester.pump();
     await tester.enterText(find.byType(TextField), 'blindbit.example:8001');
-    await tester.tap(find.text('Save backend'));
-    await tester.pumpAndSettle();
+    if (pressSave) {
+      await tester.tap(find.text('Save backend'));
+      await tester.pumpAndSettle();
+    }
 
-    return controller;
+    return actualController;
   }
 
   testWidgets(
@@ -135,5 +174,153 @@ void main() {
         reason: 'the save is committed before the apply');
     expect(find.byType(ChainBackendScreen), findsOneWidget);
     expect(find.text(backendApplyDivergenceMessage), findsOneWidget);
+  });
+
+  testWidgets(
+      'frigate→blindbit save with no service and no host drops the B4.1 '
+      'pending line (t_b4992a7d — regression vs 67b6bfe2)', (tester) async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+
+    final frigateState = FrigateState();
+    late Database db;
+    late Directory tmpDir;
+
+    // Real-async DB setup inside runAsync (FakeAsync zone caveat, see
+    // test/screens/confirm_wallet_deletion_test.dart).
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('t_b4992a7d-');
+      db = await databaseFactoryFfi.openDatabase('${tmpDir.path}/test.db');
+      await db.execute('PRAGMA foreign_keys = ON');
+      await applyMigrations(db);
+      FrigateCandidatesRepository.testDatabaseOverride = () async => db;
+      // Seed the ghost: one pending candidate, line live on the state.
+      await FrigateCandidatesRepository.instance.upsertCandidate(
+        FrigateCandidate(
+          txid: _pendingTxid,
+          vout: 0,
+          tweak: Uint8List.fromList(List.filled(32, 7)),
+          script: Uint8List.fromList([0x51, 0x20]),
+          amountSat: 5000,
+          firstSeen: 1700000000000,
+          source: 'frigate-mempool',
+        ),
+      );
+      await frigateState.refresh();
+    });
+    expect(frigateState.pendingBalanceSat, 5000,
+        reason: 'the repro precondition: the B4.1 line is live before the '
+            'save');
+
+    var applyCalls = 0;
+    final controller = await saveBlindbitSwitch(
+      tester,
+      result: BackendApplyResult.noService,
+      onApply: () => applyCalls++,
+      controller: _RecordingController(frigateState: frigateState),
+      pressSave: false,
+    );
+
+    // The save tap AND the wait for the registry drain both run in real
+    // async (the screen's DB cleanup cannot progress under a FakeAsync
+    // pumpAndSettle) — the drain is the completion signal, independent of
+    // the UI pump.
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Save backend'));
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      while (DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        if (frigateState.pendingBalanceSat == null &&
+            (await FrigateCandidatesRepository.instance
+                    .getPendingCandidates())
+                .isEmpty) {
+          break;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    });
+    await tester.pumpAndSettle();
+
+    expect(applyCalls, 1);
+    expect(controller.stopCalls, 0,
+        reason: 'the eviction must run WITHOUT stopping any subscription — '
+            'no live writer exists on noService, but the screen must never '
+            'regress to the t_86680077 pre-fix stop fallback (B2.3)');
+    final pendingAfter = await tester.runAsync(() =>
+        FrigateCandidatesRepository.instance.getPendingCandidates());
+    expect(pendingAfter, isEmpty,
+        reason: 'the t_86680077 eviction semantics must run on the '
+            'no-delivery path: the registry rows cannot survive the '
+            'frigate→blindbit save when nobody holds the lease');
+    expect(frigateState.pendingBalanceSat, isNull,
+        reason: 'the B4.1 pending line must clear on screen — the ghost '
+            'until app restart is the regression');
+    expect(find.byType(ChainBackendScreen), findsOneWidget);
+    expect(find.text(backendApplyDivergenceMessage), findsOneWidget,
+        reason: 'the divergence message stays: the swap itself was NOT '
+            'delivered, only the stale pending claims are cleared');
+
+    await tester.runAsync(() async {
+      FrigateCandidatesRepository.testDatabaseOverride = null;
+      await db.close();
+      await tmpDir.delete(recursive: true);
+    });
+  });
+
+  testWidgets(
+      'frigate→blindbit save with a live-writer outcome keeps the pending '
+      'line (t_b4992a7d — B2.3: the lease-holding writer owns the claims)',
+      (tester) async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+
+    final frigateState = FrigateState();
+    late Database db;
+    late Directory tmpDir;
+
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('t_b4992a7d-');
+      db = await databaseFactoryFfi.openDatabase('${tmpDir.path}/test.db');
+      await db.execute('PRAGMA foreign_keys = ON');
+      await applyMigrations(db);
+      FrigateCandidatesRepository.testDatabaseOverride = () async => db;
+      await FrigateCandidatesRepository.instance.upsertCandidate(
+        FrigateCandidate(
+          txid: _pendingTxid,
+          vout: 0,
+          tweak: Uint8List.fromList(List.filled(32, 7)),
+          script: Uint8List.fromList([0x51, 0x20]),
+          amountSat: 5000,
+          firstSeen: 1700000000000,
+          source: 'frigate-mempool',
+        ),
+      );
+      await frigateState.refresh();
+    });
+
+    await saveBlindbitSwitch(
+      tester,
+      result: BackendApplyResult.hostError,
+      onApply: () {},
+      controller: _RecordingController(frigateState: frigateState),
+    );
+
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    });
+    await tester.pumpAndSettle();
+
+    expect(frigateState.pendingBalanceSat, 5000,
+        reason: 'hostError means a writer may still hold the lease with a '
+            'live frigate scanner — the screen must not drop ITS pending '
+            'claims under it (B2.3); the divergence message tells the user '
+            'to retry instead');
+    expect(find.text(backendApplyDivergenceMessage), findsOneWidget);
+
+    await tester.runAsync(() async {
+      FrigateCandidatesRepository.testDatabaseOverride = null;
+      await db.close();
+      await tmpDir.delete(recursive: true);
+    });
   });
 }
