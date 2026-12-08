@@ -81,8 +81,9 @@ class FrigateSubscriptionController {
   int? _ownedEpoch;
 
   /// Bound on each non-critical teardown leg of [stopSubscription] (the
-  /// event-stream cancel and the confirmation monitor's electrum teardown,
-  /// t_197eac90). The device showed a wedged electrum close stalling the
+  /// event-stream cancel, the confirmation monitor's electrum teardown and
+  /// the registry pending-claim drop; t_197eac90, t_f8f9860c). The device
+  /// showed a wedged electrum close stalling the
   /// whole backend swap past the host's 10 s drain bound (M-a: swap failed,
   /// slot left empty). The Rust-held subscription stop is NOT bounded — it
   /// is synchronous and runs FIRST, before any leg that can hang.
@@ -314,9 +315,10 @@ class FrigateSubscriptionController {
   /// synchronous and cannot hang, and stopping it before any awaitable leg
   /// closes the stale-stop window (a delayed leg landing after a newer wake
   /// re-subscribed killed the newborn subscription 3 ms after start on the
-  /// device). The event-stream cancel and the monitor's electrum teardown
-  /// are each bounded by [stopLegTimeout]: a wedged electrum close may
-  /// never again stall a backend swap past the host's drain bound (M-a).
+  /// device). The event-stream cancel, the monitor's electrum teardown and
+  /// the registry pending-claim drop are each bounded by [stopLegTimeout]:
+  /// a wedged leg may never again stall a backend swap past the host's
+  /// drain bound (M-a).
   Future<void> stopSubscription() async {
     // t_f676e7eb: an epoch-owning controller stops ONLY the subscription
     // instance it (re)started — a stale teardown leg can no longer kill a
