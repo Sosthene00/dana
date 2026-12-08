@@ -134,6 +134,13 @@ const String bgKeySync = 'sync';
 /// an unsafe double-trigger race on the single subscription controller.
 const String bgKeyApplyBackend = 'applyBackend';
 
+/// t_6eac146a (F-R12b silent-success): background service -> main isolate:
+/// the requested apply FINISHED. Value is a bool — true when the scanner
+/// swap completed, false when it failed (e.g. the M-a drain timeout leaves
+/// the slot empty). Without this message a "delivered" request whose swap
+/// then fails is invisible to the UI.
+const String bgKeyApplyBackendResult = 'applyBackendResult';
+
 // Enforce english convention for amounts inputs
 const String decimalSeparator = '.';
 const String groupSeparator = ',';

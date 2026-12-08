@@ -178,15 +178,36 @@ class SynchronizationTaskHandler extends TaskHandler {
   /// swap covers both save directions and coexistence of the two commands
   /// would be an unsafe double-trigger race on the single subscription
   /// controller.
+  ///
+  /// t_6eac146a (F-R12b silent-success): whatever the swap does, its
+  /// OUTCOME is delivered back to the main isolate
+  /// ({bgKeyApplyBackendResult: bool}) — a request that was received but
+  /// whose swap then failed (drain timeout, empty slot) must be surfaceable
+  /// by the UI, never vanish into a log line.
   Future<void> _applyBackend() async {
+    bool applied;
     try {
-      await _ensureInit();
-      _startHeight = null;
-      _endHeight = null;
-      await _host?.applyBackend();
+      await applyToHost();
+      applied = true;
     } catch (e) {
       Logger().e('[BG] apply backend failed: $e');
+      applied = false;
     }
+    deliverToMain({bgKeyApplyBackendResult: applied});
+  }
+
+  /// The swap itself. Test seam: the apply-outcome wire test subclasses the
+  /// handler and replaces this (no @override on the pre-fix base — there
+  /// the real body runs and sends nothing, which is the pinned red).
+  Future<void> applyToHost() async {
+    await _ensureInit();
+    _startHeight = null;
+    _endHeight = null;
+    final host = _host;
+    if (host == null || !host.isRunning) {
+      throw StateError('no running sync host to apply the backend swap to');
+    }
+    await host.applyBackend();
   }
 
   Future<void> _ensureInit() {

@@ -293,4 +293,27 @@ void main() {
     expect(find.byType(ChainBackendScreen), findsOneWidget);
     expect(find.text(backendApplyDivergenceMessage), findsOneWidget);
   });
+
+  // t_6eac146a (t_197eac90 criterion 2, F-R12b silent-success): the typed
+  // BackendApplyResult grows a `failed` value for the SERVICE path — the
+  // request was delivered, but the swap itself failed in the background
+  // (scanner drain timeout, M-a empty slot). The outcome now travels back
+  // over the wire (bgKeyApplyBackendResult) and must surface the same
+  // divergence copy, never a silent pop.
+  // RED against the base: `failed` does not exist (compile absence) —
+  // the service path never reported the swap outcome at all.
+  testWidgets(
+      'F-R12b (t_6eac146a): a failed service apply (delivered request, '
+      'failed swap) surfaces the divergence copy inline without navigation',
+      (tester) async {
+    final apply = _ApplyProbe(result: BackendApplyResult.failed);
+
+    await saveFrigate(tester, apply: apply);
+
+    expect(apply.calls, 1);
+    expect(find.byType(ChainBackendScreen), findsOneWidget,
+        reason: 'a failed apply must never pop silently to Settings');
+    expect(find.text(backendApplyDivergenceMessage), findsOneWidget,
+        reason: 'the failure copy is user-visible inline (OD-5 wording)');
+  });
 }

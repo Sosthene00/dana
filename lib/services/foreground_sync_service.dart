@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:danawallet/constants.dart';
@@ -28,6 +29,9 @@ abstract interface class ForegroundServiceAdapter {
 
   /// Stops the service. Only called after a live [isRunning] probe.
   Future<void> stopService();
+
+  /// Sends a wire command to the task handler (e.g. bgKeyApplyBackend).
+  Future<void> sendDataToTask(Map<String, Object?> data);
 }
 
 class _PluginForegroundServiceAdapter implements ForegroundServiceAdapter {
@@ -58,6 +62,11 @@ class _PluginForegroundServiceAdapter implements ForegroundServiceAdapter {
 
   @override
   Future<void> stopService() => FlutterForegroundTask.stopService();
+
+  @override
+  Future<void> sendDataToTask(Map<String, Object?> data) async {
+    FlutterForegroundTask.sendDataToTask(data);
+  }
 }
 
 class ForegroundSyncService {
@@ -124,20 +133,76 @@ class ForegroundSyncService {
 
   /// Ask the live foreground service to apply the committed backend.
   /// The service host stops its current scanner and starts the one the
-  /// settings now name. Returns [BackendApplyResult.delivered] when the
-  /// request was handed to a running service — the caller must not also
-  /// start a scanner in this isolate. A not-delivered result names the
-  /// reason (M-c: the caller surfaces the divergence, never silently
-  /// drops it). Supersedes R11's requestFrigateRestart (owner ruling
-  /// 2026-12-06): the swap covers both save directions, and a blindbit
-  /// save now reaches the service too.
+  /// settings now name. Returns [BackendApplyResult.delivered] only once
+  /// the service CONFIRMED the swap completed (t_6eac146a: the outcome
+  /// travels back over bgKeyApplyBackendResult and is awaited here — a
+  /// request that was received but whose swap failed returns
+  /// [BackendApplyResult.failed], never a silent success). A not-delivered
+  /// result names the reason (M-c: the caller surfaces the divergence,
+  /// never silently drops it). Supersedes R11's requestFrigateRestart
+  /// (owner ruling 2026-12-06): the swap covers both save directions, and
+  /// a blindbit save now reaches the service too.
   static Future<BackendApplyResult> requestApplyBackend() async {
-    if (!Platform.isAndroid) return BackendApplyResult.noService;
-    if (!await FlutterForegroundTask.isRunningService) {
+    if (!(debugIsAndroidOverride || Platform.isAndroid)) {
       return BackendApplyResult.noService;
     }
-    FlutterForegroundTask.sendDataToTask({bgKeyApplyBackend: true});
-    return BackendApplyResult.delivered;
+    if (!await _adapter.isRunning()) {
+      return BackendApplyResult.noService;
+    }
+    _ensureApplyOutcomeCallback();
+    final outcome = Completer<bool>();
+    _pendingApplyOutcome = outcome;
+    await _adapter.sendDataToTask({bgKeyApplyBackend: true});
+    final applied =
+        await outcome.future.timeout(applyOutcomeWait, onTimeout: () => false);
+    if (identical(_pendingApplyOutcome, outcome)) {
+      _pendingApplyOutcome = null;
+    }
+    Logger().i(
+        'applyBackend outcome from the service: ${applied ? 'swap applied' : 'swap FAILED'}');
+    return applied ? BackendApplyResult.delivered : BackendApplyResult.failed;
+  }
+
+  /// The request awaiting the service's swap outcome, if any. Armed by
+  /// [requestApplyBackend], completed by [handleApplyOutcomeData].
+  static Completer<bool>? _pendingApplyOutcome;
+  static bool _applyOutcomeCallbackRegistered = false;
+
+  /// How long the request waits for the service's swap outcome before it
+  /// gives up and reports [BackendApplyResult.failed]. Generous relative
+  /// to the host's 10 s drain timeout (M-a) so an honest slow swap is
+  /// never misreported; the caller's own apply timeout (the screen's 10 s
+  /// default) stays the tighter bound. Test seam: shorten it.
+  @visibleForTesting
+  static Duration applyOutcomeWait = const Duration(seconds: 15);
+
+  /// Test seam: forces the Android foreground-service path off-device
+  /// (mirrors [SyncOrchestrator.debugIsAndroidOverride]).
+  @visibleForTesting
+  static bool debugIsAndroidOverride = false;
+
+  /// One shared main-isolate receiver for the service's swap outcome
+  /// (t_6eac146a). The plugin fans each received data message out to every
+  /// registered callback (a List, not a single slot), so this coexists
+  /// with registerFrigatePingReceiver's callback.
+  static void _ensureApplyOutcomeCallback() {
+    if (_applyOutcomeCallbackRegistered) return;
+    _applyOutcomeCallbackRegistered = true;
+    FlutterForegroundTask.addTaskDataCallback(handleApplyOutcomeData);
+  }
+
+  /// Apply-outcome leg of the service→main data contract: completes the
+  /// pending request with the swap result (true = swap completed). Exposed
+  /// for the adapter fake (foreground_service_lifecycle_test.dart), which
+  /// stands in for the live service.
+  @visibleForTesting
+  static void handleApplyOutcomeData(Object data) {
+    if (data is! Map || !data.containsKey(bgKeyApplyBackendResult)) return;
+    final pending = _pendingApplyOutcome;
+    _pendingApplyOutcome = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete(data[bgKeyApplyBackendResult] == true);
+    }
   }
 }
 

@@ -183,6 +183,11 @@ class _NoServiceAdapter implements ForegroundServiceAdapter {
 
   @override
   Future<void> stopService() async {}
+
+  @override
+  Future<void> sendDataToTask(Map<String, Object?> data) async {
+    // No live service: the apply wire is never exercised here.
+  }
 }
 
 class _NotificationGrantedPermissionState extends PermissionState {
