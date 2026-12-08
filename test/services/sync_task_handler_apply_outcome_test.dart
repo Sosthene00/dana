@@ -83,8 +83,10 @@ void main() {
     }
   }
 
-  bool outcomeSeen(bool applied) => bridgeMessages
-      .any((m) => m is Map && m[bgKeyApplyBackendResult] == applied);
+  /// dsh m-5: count, not presence — the outcome must arrive EXACTLY once.
+  int outcomeCount(bool applied) => bridgeMessages
+      .where((m) => m is Map && m[bgKeyApplyBackendResult] == applied)
+      .length;
 
   test(
       'a FAILED host apply (scanner drain timeout) reports its outcome '
@@ -96,9 +98,11 @@ void main() {
 
     handler.onReceiveData({bgKeyApplyBackend: true});
 
-    await waitFor(() => outcomeSeen(false),
+    await waitFor(() => outcomeCount(false) >= 1,
         reason: 'the failed swap never reported its outcome to the main '
             'isolate — the UI cannot surface what it is never told');
+    expect(outcomeCount(false), 1,
+        reason: 'exactly one outcome message, never a double report');
   });
 
   test('a successful host apply reports its outcome to the main isolate',
@@ -107,8 +111,10 @@ void main() {
 
     handler.onReceiveData({bgKeyApplyBackend: true});
 
-    await waitFor(() => outcomeSeen(true),
+    await waitFor(() => outcomeCount(true) >= 1,
         reason: 'the completed swap never reported its outcome to the main '
             'isolate — the screen cannot pop on a confirmed apply');
+    expect(outcomeCount(true), 1,
+        reason: 'exactly one outcome message, never a double report');
   });
 }

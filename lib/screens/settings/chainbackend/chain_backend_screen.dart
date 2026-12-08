@@ -23,7 +23,12 @@ class ChainBackendScreen extends StatefulWidget {
   const ChainBackendScreen(
       {super.key,
       this.probe,
-      this.applyTimeout = const Duration(seconds: 10),
+      // dsh M-1 (t_6eac146a): must exceed the service-side applyOutcomeWait
+      // (15 s), itself > the host's 10 s drain timeout (M-a) — an honest
+      // slow swap then resolves delivered before this UI bound, and a
+      // wedged apply is reported by the 15 s backstop, not as a false
+      // divergence here.
+      this.applyTimeout = const Duration(seconds: 20),
       this.applyBackend});
 
   /// Injectable Frigate probe (tests). Never a subscribe.

@@ -28,6 +28,7 @@ import 'package:danawallet/states/frigate_state.dart';
 import 'package:danawallet/states/permission_state.dart';
 import 'package:danawallet/states/sync_progress_state.dart';
 import 'package:danawallet/states/wallet_state.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
@@ -87,11 +88,15 @@ class _CountingServiceAdapter implements ForegroundServiceAdapter {
   Future<void> sendDataToTask(Map<String, Object?> data) async {
     sentToTask.add(data);
     // Stand in for the live service: perform (or fail) the swap and
-    // report the outcome exactly as the real task handler does.
+    // report the outcome exactly as the real task handler does —
+    // echoing the request id (dsh B-1).
     final outcome = applyOutcome;
     if (outcome != null) {
-      ForegroundSyncService.handleApplyOutcomeData(
-          {bgKeyApplyBackendResult: outcome});
+      ForegroundSyncService.handleApplyOutcomeData({
+        bgKeyApplyBackendResult: outcome,
+        if (data[bgKeyApplyBackendId] is int)
+          bgKeyApplyBackendId: data[bgKeyApplyBackendId] as int,
+      });
     }
   }
 }
@@ -282,6 +287,86 @@ void main() {
       expect(result, BackendApplyResult.noService);
       expect(adapter.sentToTask, isEmpty,
           reason: 'nothing is sent to a service that is not running');
+    });
+
+    test(
+        'overlapping applies are routed by request id — no misroute '
+        '(dsh B-1)', () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = null; // outcomes delivered manually, by id
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final first = ForegroundSyncService.requestApplyBackend();
+      final second = ForegroundSyncService.requestApplyBackend();
+      await pumpEventQueue();
+
+      // The first request's outcome arrives while the second is pending.
+      ForegroundSyncService.handleApplyOutcomeData({
+        bgKeyApplyBackendResult: false,
+        bgKeyApplyBackendId: adapter.sentToTask[0][bgKeyApplyBackendId],
+      });
+      ForegroundSyncService.handleApplyOutcomeData({
+        bgKeyApplyBackendResult: true,
+        bgKeyApplyBackendId: adapter.sentToTask[1][bgKeyApplyBackendId],
+      });
+
+      expect(await first, BackendApplyResult.failed,
+          reason: 'the first request resolves with ITS OWN outcome');
+      expect(await second, BackendApplyResult.delivered,
+          reason: 'the second request must not inherit the first outcome');
+    });
+
+    test(
+        'a stale outcome (unknown id) is dropped, never misrouted '
+        '(dsh M-4)', () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = null;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final request = ForegroundSyncService.requestApplyBackend();
+      await pumpEventQueue();
+
+      ForegroundSyncService.handleApplyOutcomeData(
+          {bgKeyApplyBackendResult: true, bgKeyApplyBackendId: 9999});
+      ForegroundSyncService.handleApplyOutcomeData({
+        bgKeyApplyBackendResult: true,
+        bgKeyApplyBackendId: adapter.sentToTask.single[bgKeyApplyBackendId],
+      });
+      expect(await request, BackendApplyResult.delivered,
+          reason: 'the stale message is dropped; the real one still routes');
+    });
+
+    test(
+        'a malformed outcome payload is dropped, not read as a failure '
+        '(dsh m-2)', () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = null;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      final request = ForegroundSyncService.requestApplyBackend();
+      await pumpEventQueue();
+
+      final id = adapter.sentToTask.single[bgKeyApplyBackendId];
+      ForegroundSyncService.handleApplyOutcomeData(
+          {bgKeyApplyBackendResult: 'yes', bgKeyApplyBackendId: id});
+      ForegroundSyncService.handleApplyOutcomeData(
+          {bgKeyApplyBackendResult: true, bgKeyApplyBackendId: id});
+      expect(await request, BackendApplyResult.delivered,
+          reason: 'only a bool payload resolves a request');
+    });
+
+    test('the outcome callback is registered on the plugin (dsh M-3)',
+        () async {
+      adapter.serviceLive = true;
+      adapter.applyOutcome = true;
+      ForegroundSyncService.debugIsAndroidOverride = true;
+
+      await ForegroundSyncService.requestApplyBackend();
+
+      expect(FlutterForegroundTask.dataCallbacks,
+          contains(ForegroundSyncService.handleApplyOutcomeData),
+          reason: 'the production receive leg must be pinned — a regression '
+              'that deletes the addTaskDataCallback call must fail here');
     });
   });
 }

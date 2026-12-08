@@ -141,6 +141,12 @@ const String bgKeyApplyBackend = 'applyBackend';
 /// then fails is invisible to the UI.
 const String bgKeyApplyBackendResult = 'applyBackendResult';
 
+/// Correlates an apply request with its outcome (dsh B-1/M-4, t_6eac146a):
+/// the send carries the request id, the outcome echoes it. An outcome
+/// whose id is unknown or already timed out is logged and dropped — it can
+/// never resolve the wrong request.
+const String bgKeyApplyBackendId = 'applyBackendId';
+
 // Enforce english convention for amounts inputs
 const String decimalSeparator = '.';
 const String groupSeparator = ',';
